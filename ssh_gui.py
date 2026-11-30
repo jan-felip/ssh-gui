@@ -35,7 +35,18 @@ try:
 except ImportError:  # pragma: no cover
     print(
         "PyYAML is missing. Set up the project venv:\n"
-        "  python3 -m venv .venv && .venv/bin/pip install PyYAML",
+        "  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+try:
+    import vault as _vault
+except ImportError as _vault_exc:  # pragma: no cover
+    print(
+        "Vault dependencies missing (argon2-cffi, cryptography).\n"
+        "  cd ~/ssh-gui && ./install.sh\n"
+        f"Detail: {_vault_exc}",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -45,9 +56,9 @@ DEFAULT_CONFIG = APP_DIR / "servers.yaml"
 EXAMPLE_CONFIG = APP_DIR / "servers.example.yaml"
 
 ADD_ACTION = "__add_host__"
+SETTINGS_ACTION = "__settings__"
 UPDATE_ACTION = "__update__"
-MenuItem = Union[str, "Server"]  # Server, ADD_ACTION, or UPDATE_ACTION
-
+MenuItem = Union[str, "Server"]  # Server, ADD/SETTINGS/UPDATE actions
 TITLE_ART = [
     "  " + line
     for line in r"""
@@ -90,7 +101,7 @@ class Server:
     git_user: Optional[str] = None
     git_token: Optional[str] = None
     remi_php: Optional[str] = None  # e.g. php83 — cached Remi enable from Vendor Drush
-    # MySQL (optional plaintext — prefer Drush/Vendor when possible; user may save after prompt)
+    # MySQL (optional — secrets encrypted at rest when vault is configured)
     mysql_host: Optional[str] = None
     mysql_db: Optional[str] = None
     mysql_user: Optional[str] = None
@@ -100,15 +111,21 @@ class Server:
     def label(self) -> str:
         return f"{self.name}  ({self.host})"
 
-    def to_yaml_dict(self) -> Dict[str, Any]:
+    def to_yaml_dict(self, raw_for_vault: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        Serialize host for YAML. Secret fields are AES-GCM-encrypted when the
+        vault is configured and unlocked; otherwise written as plaintext
+        (migration will encrypt on next start).
+        """
         data: Dict[str, Any] = {
             "host": self.host,
             "user": self.user,
         }
         if self.port != 22:
             data["port"] = self.port
+        vault_raw = raw_for_vault if raw_for_vault is not None else {}
         if self.password:
-            data["pass"] = self.password
+            data["pass"] = _vault.encode_secret_field(self.password, vault_raw) or self.password
         if self.identity:
             data["identity"] = _home_tilde(self.identity)
         if self.notes:
@@ -120,7 +137,9 @@ class Server:
         if self.git_user:
             data["git_user"] = self.git_user
         if self.git_token:
-            data["git_token"] = self.git_token
+            data["git_token"] = (
+                _vault.encode_secret_field(self.git_token, vault_raw) or self.git_token
+            )
         if self.remi_php:
             data["remi_php"] = self.remi_php
         if self.mysql_host:
@@ -130,7 +149,9 @@ class Server:
         if self.mysql_user:
             data["mysql_user"] = self.mysql_user
         if self.mysql_pass:
-            data["mysql_pass"] = self.mysql_pass
+            data["mysql_pass"] = (
+                _vault.encode_secret_field(self.mysql_pass, vault_raw) or self.mysql_pass
+            )
         return data
 
 
@@ -155,9 +176,22 @@ def load_raw(config_path: Path) -> Dict[str, Any]:
     return raw
 
 
+def _parse_secret(value: Any) -> Optional[str]:
+    """Decrypt vault ciphertext when unlocked; pass plaintext through."""
+    if value is None or value == "":
+        return None
+    try:
+        return _vault.decode_secret_field(value, require_unlock=True)
+    except _vault.VaultLocked:
+        # Inventory stays readable; secret consumers must unlock first.
+        return None
+
+
 def parse_servers(raw: Dict[str, Any]) -> List[Server]:
     servers: List[Server] = []
     for name, data in raw.items():
+        if _vault.is_meta_key(str(name)):
+            continue
         if not isinstance(data, dict):
             raise ValueError(f"Invalid entry for '{name}': expected a mapping.")
         host = data.get("host")
@@ -170,19 +204,19 @@ def parse_servers(raw: Dict[str, Any]) -> List[Server]:
                 name=str(name),
                 host=str(host),
                 user=str(user),
-                password=(str(data["pass"]) if data.get("pass") else None),
+                password=_parse_secret(data.get("pass")),
                 port=port,
                 identity=expand_path(data.get("identity") or data.get("key")),
                 notes=(str(data["notes"]) if data.get("notes") else None),
                 web_remote=(str(data["web_remote"]) if data.get("web_remote") else None),
                 web_local=expand_path(str(data["web_local"])) if data.get("web_local") else None,
                 git_user=(str(data["git_user"]) if data.get("git_user") else None),
-                git_token=(str(data["git_token"]) if data.get("git_token") else None),
+                git_token=_parse_secret(data.get("git_token")),
                 remi_php=(str(data["remi_php"]) if data.get("remi_php") else None),
                 mysql_host=(str(data["mysql_host"]) if data.get("mysql_host") else None),
                 mysql_db=(str(data["mysql_db"]) if data.get("mysql_db") else None),
                 mysql_user=(str(data["mysql_user"]) if data.get("mysql_user") else None),
-                mysql_pass=(str(data["mysql_pass"]) if data.get("mysql_pass") else None),
+                mysql_pass=_parse_secret(data.get("mysql_pass")),
             )
         )
     return servers
@@ -190,8 +224,14 @@ def parse_servers(raw: Dict[str, Any]) -> List[Server]:
 
 def load_servers(config_path: Path) -> List[Server]:
     """Load hosts sorted alphabetically by name (case-insensitive)."""
+    raw = load_raw(config_path)
+    # Encrypt any hand-edited plaintext leftovers while unlocked
+    if _vault.needs_plaintext_sweep(raw) and _vault.get_session().is_unlocked():
+        swept = _vault.migrate_leftover_plaintext(raw)
+        _write_raw_map(config_path, swept)
+        raw = swept
     return sorted(
-        parse_servers(load_raw(config_path)),
+        parse_servers(raw),
         key=lambda s: s.name.casefold(),
     )
 
@@ -217,27 +257,67 @@ def _write_raw_map(config_path: Path, raw: Dict[str, Any]) -> None:
         pass
 
 
+def _ensure_vault_for_secret_write(config_path: Path, server: Server) -> Dict[str, Any]:
+    """
+    Before writing a host that carries secrets: ensure vault exists + unlocked.
+    Creates vault on first secret when none is configured (CLI path uses getpass).
+    """
+    raw = _read_raw_map(config_path)
+    has_secrets = bool(server.password or server.git_token or server.mysql_pass)
+    if not has_secrets:
+        return raw
+    if _vault.vault_configured(raw):
+        if not _vault.get_session().is_unlocked():
+            raise _vault.VaultLocked(
+                "Vault is locked. Open ssh-gui and unlock, then try again."
+            )
+        return raw
+    # First secret ever — set up vault via terminal prompts (no TUI here)
+    import getpass
+
+    print()
+    print("First secret in servers.yaml — create a vault passphrase.")
+    print("(Argon2id + AES-GCM; non-secrets stay readable in the file.)")
+    while True:
+        a = getpass.getpass("New passphrase: ")
+        b = getpass.getpass("Confirm passphrase: ")
+        if not a:
+            print("Passphrase cannot be empty.")
+            continue
+        if a != b:
+            print("Passphrases did not match. Try again.")
+            continue
+        break
+    new_raw, _key = _vault.bootstrap_vault(raw, a)
+    _write_raw_map(config_path, new_raw)
+    return new_raw
+
+
 def save_server(config_path: Path, server: Server) -> None:
     """Append a new server entry to the YAML file."""
-    raw = _read_raw_map(config_path)
-    if server.name in raw:
+    raw = _ensure_vault_for_secret_write(config_path, server)
+    if server.name in raw and not _vault.is_meta_key(server.name):
         raise ValueError(f"A host named '{server.name}' already exists.")
-    raw[server.name] = server.to_yaml_dict()
+    if _vault.is_meta_key(server.name):
+        raise ValueError(f"Host name '{server.name}' is reserved.")
+    raw[server.name] = server.to_yaml_dict(raw_for_vault=raw)
     _write_raw_map(config_path, raw)
 
 
 def update_server(config_path: Path, original_name: str, server: Server) -> None:
     """Update an existing server; supports renaming while preserving order."""
-    raw = _read_raw_map(config_path)
+    raw = _ensure_vault_for_secret_write(config_path, server)
     if original_name not in raw:
         raise ValueError(f"Host '{original_name}' was not found in the config.")
     if server.name != original_name and server.name in raw:
         raise ValueError(f"A host named '{server.name}' already exists.")
+    if _vault.is_meta_key(server.name):
+        raise ValueError(f"Host name '{server.name}' is reserved.")
 
     new_raw: Dict[str, Any] = {}
     for key, value in raw.items():
         if key == original_name:
-            new_raw[server.name] = server.to_yaml_dict()
+            new_raw[server.name] = server.to_yaml_dict(raw_for_vault=raw)
         else:
             new_raw[key] = value
     _write_raw_map(config_path, new_raw)
@@ -246,10 +326,15 @@ def update_server(config_path: Path, original_name: str, server: Server) -> None
 def delete_server(config_path: Path, name: str) -> None:
     """Remove a server entry from the YAML file."""
     raw = _read_raw_map(config_path)
-    if name not in raw:
+    if name not in raw or _vault.is_meta_key(name):
         raise ValueError(f"Host '{name}' was not found in the config.")
     del raw[name]
     _write_raw_map(config_path, raw)
+
+
+def action_toggles(config_path: Path) -> Dict[str, bool]:
+    """Global host-action visibility toggles from vault settings."""
+    return _vault.read_settings_from_path(config_path).normalized_actions()
 
 
 def _identity_display(path: Optional[str]) -> str:
@@ -633,6 +718,7 @@ def _menu_items(
 ) -> List[MenuItem]:
     items: List[MenuItem] = list(servers)
     items.append(ADD_ACTION)
+    items.append(SETTINGS_ACTION)
     if show_update:
         items.append(UPDATE_ACTION)
     return items
@@ -790,7 +876,386 @@ def _draw_search_box(
     return y + 4
 
 
-def _update_banner_geometry(term_w: int) -> Tuple[int, int]:
+def _draw_passphrase_box(
+    stdscr: "curses._CursesWindow",
+    y: int,
+    term_w: int,
+    typed: str,
+    *,
+    placeholder: str = "Enter passphrase…",
+    error: str = "",
+) -> int:
+    """
+    Same charcoal strip as live search, but no magnifying glass.
+    Masks typed characters. Title art already shows «SSH-GUI By Walker #61899».
+    Returns next free row.
+    """
+    margin = 2
+    box_w = max(8, term_w - 1 - margin * 2)
+    x0 = margin
+    text_attr = curses.color_pair(16)
+    mute_attr = curses.color_pair(17)
+    if curses.COLORS < 16:
+        mute_attr |= curses.A_DIM
+    fill = " " * box_w
+    _safe_add(stdscr, y, x0, fill, mute_attr)
+    text_y = y + 1
+    prefix = "  "
+    if typed:
+        masked = "•" * len(typed)
+        avail = max(0, box_w - len(prefix))
+        shown = masked[-avail:] if len(masked) > avail else masked
+        rest = shown + (" " * max(0, box_w - len(prefix) - len(shown)))
+        _safe_add(stdscr, text_y, x0, prefix[:box_w], mute_attr)
+        _safe_add(
+            stdscr,
+            text_y,
+            x0 + len(prefix),
+            rest[: max(0, box_w - len(prefix))],
+            text_attr,
+        )
+    else:
+        body = prefix + placeholder
+        pad = max(0, box_w - len(body))
+        _safe_add(stdscr, text_y, x0, (body + (" " * pad))[:box_w], mute_attr)
+    _safe_add(stdscr, y + 2, x0, fill, mute_attr)
+    next_y = y + 4
+    if error:
+        _safe_add(stdscr, next_y, x0, error[: max(0, box_w)], curses.color_pair(7))
+        next_y += 1
+    return next_y
+
+
+def _prompt_passphrase_box(
+    stdscr: "curses._CursesWindow",
+    *,
+    placeholder: str,
+    hint: str = "",
+) -> Optional[str]:
+    """Modal charcoal passphrase entry. Enter submits; Esc cancels."""
+    _curses_blocking_input(stdscr)
+    buf: List[str] = []
+    error = ""
+    while True:
+        stdscr.clear()
+        h, w = stdscr.getmaxyx()
+        list_top = draw_banner(stdscr, h, w)
+        if hint:
+            _safe_add(stdscr, list_top, 2, hint[: max(0, w - 3)], curses.color_pair(2))
+            list_top += 2
+        _draw_passphrase_box(
+            stdscr,
+            list_top,
+            w,
+            "".join(buf),
+            placeholder=placeholder,
+            error=error,
+        )
+        _safe_add(
+            stdscr,
+            h - 1,
+            0,
+            "Enter confirm · Esc cancel · wrong passphrase retries (never wipes)",
+            curses.A_DIM,
+        )
+        stdscr.refresh()
+        key = _curses_getch(stdscr)
+        if key == 27:
+            return None
+        if key in (curses.KEY_ENTER, 10, 13):
+            return "".join(buf)
+        if key in (curses.KEY_BACKSPACE, 127, 8):
+            if buf:
+                buf.pop()
+            error = ""
+            continue
+        if 32 <= key <= 126:
+            buf.append(chr(key))
+            error = ""
+
+
+def _vault_setup_passphrase(stdscr: "curses._CursesWindow") -> Optional[str]:
+    """Prompt new passphrase twice. Returns passphrase or None if cancelled."""
+    while True:
+        a = _prompt_passphrase_box(
+            stdscr,
+            placeholder="Choose a new passphrase…",
+            hint="Encrypt secrets in servers.yaml (Argon2id → AES-GCM). Hosts/paths stay readable.",
+        )
+        if a is None:
+            return None
+        if not a:
+            continue
+        b = _prompt_passphrase_box(
+            stdscr,
+            placeholder="Confirm passphrase…",
+            hint="Type the same passphrase again.",
+        )
+        if b is None:
+            return None
+        if a == b:
+            return a
+        # Mismatch — show briefly then retry
+        stdscr.clear()
+        h, w = stdscr.getmaxyx()
+        y = draw_banner(stdscr, h, w)
+        _safe_add(stdscr, y, 2, "Passphrases did not match. Try again.", curses.color_pair(7))
+        _safe_add(stdscr, y + 2, 2, "Press any key…", curses.A_DIM)
+        stdscr.refresh()
+        _curses_getch(stdscr)
+
+
+def ensure_vault_ready(stdscr: "curses._CursesWindow", config_path: Path) -> bool:
+    """
+    Migration + unlock gate before the main list.
+    Returns False if user cancels setup/unlock (caller should quit).
+    Wrong unlock passphrase retries — never wipes the file.
+    """
+    if not config_path.is_file():
+        return True
+    try:
+        raw = load_raw(config_path)
+    except (ValueError, yaml.YAMLError, FileNotFoundError):
+        return True
+
+    # 1) First-time migration: plaintext secrets → create vault
+    if _vault.needs_setup(raw):
+        while True:
+            pw = _vault_setup_passphrase(stdscr)
+            if pw is None:
+                return False
+            try:
+                new_raw, _key = _vault.bootstrap_vault(raw, pw)
+                _write_raw_map(config_path, new_raw)
+                raw = new_raw
+                break
+            except _vault.VaultError as exc:
+                stdscr.clear()
+                h, w = stdscr.getmaxyx()
+                y = draw_banner(stdscr, h, w)
+                _safe_add(stdscr, y, 2, f"Vault setup failed: {exc}", curses.color_pair(7))
+                _safe_add(stdscr, y + 2, 2, "Press any key to retry…", curses.A_DIM)
+                stdscr.refresh()
+                _curses_getch(stdscr)
+
+    # 2) Unlock when ciphertext present / session expired
+    while _vault.needs_unlock(raw):
+        typed = _prompt_passphrase_box(
+            stdscr,
+            placeholder="Enter passphrase…",
+            hint="Unlock encrypted secrets (cached in memory for a few minutes).",
+        )
+        if typed is None:
+            return False
+        try:
+            _vault.unlock_raw(raw, typed)
+            break
+        except _vault.WrongPassphrase:
+            stdscr.clear()
+            h, w = stdscr.getmaxyx()
+            y = draw_banner(stdscr, h, w)
+            _safe_add(stdscr, y, 2, "Wrong passphrase. Try again — nothing was wiped.", curses.color_pair(7))
+            _safe_add(stdscr, y + 2, 2, "Press any key…", curses.A_DIM)
+            stdscr.refresh()
+            _curses_getch(stdscr)
+            # reload in case file changed externally
+            try:
+                raw = load_raw(config_path)
+            except (ValueError, yaml.YAMLError, FileNotFoundError):
+                return False
+        except _vault.VaultError as exc:
+            stdscr.clear()
+            h, w = stdscr.getmaxyx()
+            y = draw_banner(stdscr, h, w)
+            _safe_add(stdscr, y, 2, f"Unlock failed: {exc}", curses.color_pair(7))
+            _safe_add(stdscr, y + 2, 2, "Press any key…", curses.A_DIM)
+            stdscr.refresh()
+            _curses_getch(stdscr)
+
+    # 3) Sweep leftover plaintext while unlocked
+    if _vault.needs_plaintext_sweep(raw) and _vault.get_session().is_unlocked():
+        try:
+            swept = _vault.migrate_leftover_plaintext(raw)
+            _write_raw_map(config_path, swept)
+        except _vault.VaultError:
+            pass
+    return True
+
+
+def _draw_settings_label(stdscr: "curses._CursesWindow", y: int, w: int, selected: bool) -> None:
+    """Draw '[⛯] Settings' under Add host."""
+    prefix = "  "
+    mark = "[⛯]"
+    rest = " Settings"
+    if selected:
+        mark_attr = curses.color_pair(5) | curses.A_BOLD
+        rest_attr = curses.color_pair(6) | curses.A_BOLD
+        try:
+            stdscr.addnstr(y, 0, " " * max(0, w - 1), w - 1, curses.color_pair(1))
+        except curses.error:
+            pass
+    else:
+        mark_attr = curses.color_pair(2) | curses.A_BOLD
+        rest_attr = curses.color_pair(4)
+    x = 0
+    try:
+        stdscr.addnstr(y, x, prefix[: max(0, w - 1)], w - 1, rest_attr if selected else curses.A_NORMAL)
+        x += len(prefix)
+        if x < w - 1:
+            stdscr.addnstr(y, x, mark[: max(0, w - 1 - x)], w - 1 - x, mark_attr)
+            x += len(mark)
+        if x < w - 1:
+            stdscr.addnstr(y, x, rest[: max(0, w - 1 - x)], w - 1 - x, rest_attr)
+    except curses.error:
+        pass
+
+
+def settings_menu(stdscr: "curses._CursesWindow", config_path: Path) -> None:
+    """
+    [⛯] Settings: cache minutes, change passphrase, global action toggles.
+    """
+    _curses_blocking_input(stdscr)
+    focus = 0
+    status = ""
+
+    def _load() -> _vault.VaultSettings:
+        return _vault.read_settings_from_path(config_path)
+
+    while True:
+        settings = _load()
+        actions = settings.normalized_actions()
+        action_keys = list(_vault.DEFAULT_ACTIONS.keys())
+        # rows: cache, change_pass, toggles..., back
+        rows: List[Tuple[str, str]] = [
+            ("cache", f"Cache duration: {settings.cache_minutes} minute(s)"),
+            ("pass", "Change passphrase…"),
+        ]
+        for ak in action_keys:
+            on = actions.get(ak, True)
+            mark = "[x]" if on else "[ ]"
+            rows.append((f"act:{ak}", f"{mark} {_vault.ACTION_LABELS.get(ak, ak)}"))
+        rows.append(("back", "← Back"))
+
+        stdscr.clear()
+        h, w = stdscr.getmaxyx()
+        _safe_add(stdscr, 0, 2, "Settings", curses.color_pair(4) | curses.A_BOLD)
+        _safe_add(
+            stdscr,
+            1,
+            2,
+            "Enter edit/toggle · ← / q back · applies to ALL hosts",
+            curses.color_pair(2),
+        )
+        if status:
+            _safe_add(stdscr, 2, 2, status[: max(0, w - 3)], curses.A_DIM)
+        top = 4
+        focus = max(0, min(focus, len(rows) - 1))
+        for i, (_rid, label) in enumerate(rows):
+            y = top + i
+            if y >= h - 1:
+                break
+            selected = i == focus
+            if selected:
+                try:
+                    stdscr.addnstr(y, 0, " " * max(0, w - 1), w - 1, curses.color_pair(1))
+                except curses.error:
+                    pass
+                attr = curses.color_pair(1) | curses.A_BOLD
+            else:
+                attr = curses.color_pair(4)
+            _safe_add(stdscr, y, 0, ("  " + label)[: max(0, w - 1)], attr)
+        stdscr.refresh()
+        key = _curses_getch(stdscr)
+        if key in (curses.KEY_UP, ord("k")):
+            focus = (focus - 1) % len(rows)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            focus = (focus + 1) % len(rows)
+        elif key in (curses.KEY_LEFT, 27, ord("q")):
+            return
+        elif key in (curses.KEY_ENTER, 10, 13):
+            rid, _label = rows[focus]
+            if rid == "back":
+                return
+            if rid == "cache":
+                raw = _read_raw_map(config_path)
+                if not _vault.vault_configured(raw):
+                    pw = _vault_setup_passphrase(stdscr)
+                    if pw is None:
+                        status = "Cancelled."
+                        continue
+                    try:
+                        new_raw, _k = _vault.bootstrap_vault(
+                            raw, pw, cache_minutes=settings.cache_minutes
+                        )
+                        _write_raw_map(config_path, new_raw)
+                        raw = new_raw
+                        status = "Vault created."
+                    except _vault.VaultError as exc:
+                        status = f"Vault setup failed: {exc}"
+                        continue
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    print()
+                    print(f"Current unlock cache: {settings.cache_minutes} minute(s)")
+                    raw_in = input("New cache duration in minutes [1–1440]: ").strip()
+                    if raw_in:
+                        minutes = max(1, min(int(raw_in), 24 * 60))
+                        raw = _read_raw_map(config_path)
+                        patched = _vault.patch_meta_settings(raw, cache_minutes=minutes)
+                        _write_raw_map(config_path, patched)
+                        status = f"Cache set to {minutes} minute(s)."
+                    else:
+                        status = "Cache unchanged."
+                except (ValueError, EOFError, KeyboardInterrupt, _vault.VaultError) as exc:
+                    status = f"Cache not changed ({exc})."
+                finally:
+                    curses.reset_prog_mode()
+                    _curses_blocking_input(stdscr)
+                    stdscr.clear()
+                    stdscr.refresh()
+                continue
+            if rid == "pass":
+                raw = _read_raw_map(config_path)
+                if not _vault.vault_configured(raw):
+                    status = "No vault yet — add a secret or set cache first."
+                    continue
+                current = _prompt_passphrase_box(
+                    stdscr,
+                    placeholder="Current passphrase…",
+                    hint="Verify current passphrase before changing.",
+                )
+                if current is None:
+                    status = "Cancelled."
+                    continue
+                new_pw = _vault_setup_passphrase(stdscr)
+                if new_pw is None:
+                    status = "Cancelled."
+                    continue
+                try:
+                    new_raw, _k = _vault.change_passphrase(raw, current, new_pw)
+                    _write_raw_map(config_path, new_raw)
+                    status = "Passphrase changed."
+                except _vault.WrongPassphrase:
+                    status = "Wrong current passphrase — nothing changed."
+                except _vault.VaultError as exc:
+                    status = f"Could not change passphrase: {exc}"
+                continue
+            if rid.startswith("act:"):
+                ak = rid.split(":", 1)[1]
+                raw = _read_raw_map(config_path)
+                new_actions = dict(actions)
+                new_actions[ak] = not new_actions.get(ak, True)
+                try:
+                    if not _vault.vault_configured(raw):
+                        status = "Create vault first (set cache or add a secret)."
+                        continue
+                    patched = _vault.patch_meta_settings(raw, actions=new_actions)
+                    _write_raw_map(config_path, patched)
+                    status = "Action visibility updated for all hosts."
+                except _vault.VaultError as exc:
+                    status = str(exc)
+                continue
     """Compact strip, left-aligned with 2-space indent (not centered). Returns (x0, box_w)."""
     x0 = 2
     text_w = len(UPDATE_BANNER_TEXT)
@@ -1502,8 +1967,28 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
         search_query = ""
         update_state = start_update_check(APP_DIR)
         show_update = False
+        vault_ready = False
 
         while True:
+            # Gate: migrate plaintext / unlock before inventory secrets are used
+            if not vault_ready:
+                _curses_blocking_input(stdscr)
+                if not ensure_vault_ready(stdscr, config_path):
+                    return ("quit", None)
+                vault_ready = True
+                _curses_menu_poll_input(stdscr)
+
+            # Re-prompt unlock if the in-memory cache expired
+            try:
+                raw_chk = load_raw(config_path) if config_path.is_file() else {}
+            except (ValueError, yaml.YAMLError, FileNotFoundError):
+                raw_chk = {}
+            if isinstance(raw_chk, dict) and _vault.needs_unlock(raw_chk):
+                _curses_blocking_input(stdscr)
+                if not ensure_vault_ready(stdscr, config_path):
+                    return ("quit", None)
+                _curses_menu_poll_input(stdscr)
+
             try:
                 servers = load_servers(config_path)
             except FileNotFoundError:
@@ -1517,6 +2002,9 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 stdscr.addstr(2, 0, "Press any key to quit.")
                 _curses_getch(stdscr)
                 return ("quit", None)
+            except _vault.VaultLocked:
+                vault_ready = False
+                continue
 
             with update_state.lock:
                 if update_state.ready:
@@ -1528,7 +2016,7 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
             items = _menu_items(visible_servers, show_update=show_update)
             if idx >= len(items):
                 idx = max(0, len(items) - 1)
-            # Visual rows: servers, blank separator (if any servers), add / update
+            # Visual rows: servers, blank separator (if any servers), add / settings / update
             # Navigation index maps over items only (not the blank line)
 
             stdscr.clear()
@@ -1554,13 +2042,15 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 content_top = list_top + 1
 
             # Build display rows: (item_index or None for blank, kind)
-            # kind: 'server' | 'blank' | 'add' | 'update_gap' | 'update_pad' | 'update'
+            # kind: 'server' | 'blank' | 'add' | 'settings' | 'update_gap' | 'update_pad' | 'update'
             display_rows: List[Tuple[Optional[int], str]] = []
             for i, item in enumerate(items):
                 if item == ADD_ACTION:
                     if visible_servers:
                         display_rows.append((None, "blank"))
                     display_rows.append((i, "add"))
+                elif item == SETTINGS_ACTION:
+                    display_rows.append((i, "settings"))
                 elif item == UPDATE_ACTION:
                     # 2 blank lines, then 3-row strip (all tied to this selectable item)
                     display_rows.append((None, "update_gap"))
@@ -1574,8 +2064,8 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
             # Find which display row corresponds to idx for scrolling
             focus_row = next(r for r, (ii, _) in enumerate(display_rows) if ii == idx)
             visible = max(1, h - content_top - 1)
-            # Pin bottom when Add host or Update strip is focused
-            if items and items[idx] in (ADD_ACTION, UPDATE_ACTION):
+            # Pin bottom when Add host / Settings / Update strip is focused
+            if items and items[idx] in (ADD_ACTION, SETTINGS_ACTION, UPDATE_ACTION):
                 start_row = max(0, len(display_rows) - visible)
             else:
                 start_row = max(
@@ -1599,6 +2089,8 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                     continue
                 if kind == "add":
                     _draw_add_label(stdscr, y, w, selected)
+                elif kind == "settings":
+                    _draw_settings_label(stdscr, y, w, selected)
                 else:
                     server = items[item_i]  # type: ignore[index]
                     assert isinstance(server, Server)
@@ -1657,7 +2149,7 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 continue
             if key == curses.KEY_RIGHT:
                 chosen = items[idx]
-                if chosen in (ADD_ACTION, UPDATE_ACTION):
+                if chosen in (ADD_ACTION, SETTINGS_ACTION, UPDATE_ACTION):
                     continue
                 assert isinstance(chosen, Server)
                 # Late import avoids circular load at startup
@@ -1679,6 +2171,11 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 continue
             elif key in (curses.KEY_ENTER, 10, 13):
                 chosen = items[idx]
+                if chosen == SETTINGS_ACTION:
+                    _curses_blocking_input(stdscr)
+                    settings_menu(stdscr, config_path)
+                    _curses_menu_poll_input(stdscr)
+                    continue
                 if chosen == UPDATE_ACTION:
                     # Leave curses, run git ff-only + install.sh, then resume menu
                     curses.def_prog_mode()
@@ -1733,7 +2230,7 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 return ("connect", chosen)
             elif key in (ord("e"), ord("E")):
                 chosen = items[idx]
-                if chosen in (ADD_ACTION, UPDATE_ACTION):
+                if chosen in (ADD_ACTION, SETTINGS_ACTION, UPDATE_ACTION):
                     continue  # edit only applies to host rows
                 assert isinstance(chosen, Server)
                 existing = {s.name for s in servers}
@@ -1776,6 +2273,66 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
             # Quit is Ctrl+C only (caught at top level after curses cleanup).
 
     return curses.wrapper(_run)
+
+
+def ensure_vault_ready_cli(config_path: Path) -> int:
+    """
+    Non-TUI migration/unlock for --list / --connect / --add.
+    Returns 0 on success, non-zero on cancel/failure.
+    """
+    import getpass
+
+    if not config_path.is_file():
+        return 0
+    try:
+        raw = load_raw(config_path)
+    except (ValueError, yaml.YAMLError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if _vault.needs_setup(raw):
+        print("Plaintext secrets found — create a vault passphrase (confirm twice).")
+        while True:
+            a = getpass.getpass("New passphrase: ")
+            b = getpass.getpass("Confirm passphrase: ")
+            if not a:
+                print("Passphrase cannot be empty.")
+                continue
+            if a != b:
+                print("Passphrases did not match. Try again.")
+                continue
+            try:
+                new_raw, _k = _vault.bootstrap_vault(raw, a)
+                _write_raw_map(config_path, new_raw)
+                raw = new_raw
+                print("Vault created; secrets encrypted in place.")
+                break
+            except _vault.VaultError as exc:
+                print(f"Vault setup failed: {exc}", file=sys.stderr)
+                return 1
+
+    while _vault.needs_unlock(raw):
+        typed = getpass.getpass("Unlock passphrase: ")
+        if typed == "":
+            print("Cancelled.", file=sys.stderr)
+            return 1
+        try:
+            _vault.unlock_raw(raw, typed)
+            break
+        except _vault.WrongPassphrase:
+            print("Wrong passphrase. Try again — nothing was wiped.")
+            continue
+        except _vault.VaultError as exc:
+            print(f"Unlock failed: {exc}", file=sys.stderr)
+            return 1
+
+    if _vault.needs_plaintext_sweep(raw) and _vault.get_session().is_unlocked():
+        try:
+            swept = _vault.migrate_leftover_plaintext(raw)
+            _write_raw_map(config_path, swept)
+        except _vault.VaultError:
+            pass
+    return 0
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -1872,12 +2429,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
 
     if args.add:
+        code = ensure_vault_ready_cli(args.config)
+        if code != 0:
+            return code
         return add_host_cli(args.config)
 
     if args.list:
         if not args.config.is_file():
             print(f"Error: config not found: {args.config}", file=sys.stderr)
             return 1
+        code = ensure_vault_ready_cli(args.config)
+        if code != 0:
+            return code
         try:
             servers = load_servers(args.config)
         except (ValueError, yaml.YAMLError) as exc:
@@ -1895,6 +2458,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.connect:
+        code = ensure_vault_ready_cli(args.config)
+        if code != 0:
+            return code
         try:
             servers = load_servers(args.config)
         except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:

@@ -12,13 +12,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import tty
 import urllib.parse
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, TextIO, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, TextIO, Tuple
 
 import ssh_gui as core
 
@@ -1870,7 +1871,7 @@ def _maybe_persist_mysql_creds(
     print(
         _c(
             _ANSI_YELLOW,
-            "Save MySQL creds to servers.yaml? (plaintext — prefer keys/Drush when you can)",
+            "Save MySQL creds to servers.yaml? (secrets encrypted when vault is unlocked)",
         )
     )
     if not _confirm_yn("Save mysql_host / mysql_db / mysql_user / mysql_pass?", default_yes=False):
@@ -2638,6 +2639,298 @@ def action_fix_permissions(server: core.Server) -> None:
     _pause()
 
 
+# Names skipped in selective-upload directory browsers (noise / huge trees).
+_SELECTIVE_SKIP_NAMES = frozenset(
+    {
+        ".git",
+        ".svn",
+        ".hg",
+        ".DS_Store",
+        "node_modules",
+        ".idea",
+        ".vscode",
+        "__pycache__",
+    }
+)
+
+
+def _selective_rel_join(rel: str, name: str) -> str:
+    name = name.strip().strip("/")
+    if not rel:
+        return name
+    return f"{rel.rstrip('/')}/{name}"
+
+
+def _list_local_dir_entries(local_abs: Path) -> List[Tuple[str, bool]]:
+    """Return [(name, is_dir), ...] for one directory level, dirs first."""
+    rows: List[Tuple[str, bool]] = []
+    try:
+        for p in local_abs.iterdir():
+            if p.name in _SELECTIVE_SKIP_NAMES:
+                continue
+            try:
+                is_dir = p.is_dir() and not p.is_symlink()
+            except OSError:
+                continue
+            rows.append((p.name, is_dir))
+    except OSError:
+        return []
+    rows.sort(key=lambda t: (not t[1], t[0].lower()))
+    return rows
+
+
+def _list_remote_dir_entries(
+    server: core.Server,
+    remote_abs: str,
+) -> Tuple[List[Tuple[str, bool]], str]:
+    """
+    One-level listing on remote. Returns ([(name, is_dir), ...], error).
+    Uses GNU find -printf (Cdmon/Linux); empty list + err on failure.
+    """
+    remote_abs = normalize_remote_path(remote_abs)
+    rq = shlex.quote(remote_abs)
+    # %y: type letter; %f: basename. Links treated as files for display.
+    cmd = (
+        f"if [ ! -d {rq} ]; then echo 'ERR:missing'; exit 0; fi; "
+        f"find {rq} -maxdepth 1 -mindepth 1 -printf '%y\\t%f\\n' 2>/dev/null | "
+        f"LC_ALL=C sort"
+    )
+    code, out, _sudo = ssh_remote_capture_sudo_fallback(
+        server, cmd, timeout=45.0, always_retry=True
+    )
+    payload = _ssh_out_payload(out)
+    if "ERR:missing" in payload:
+        return [], "(path missing on remote)"
+    if code != 0:
+        return [], (payload.strip() or f"list failed (exit {code})")[:80]
+    rows: List[Tuple[str, bool]] = []
+    for raw in payload.splitlines():
+        line = raw.strip()
+        if not line or "\t" not in line:
+            continue
+        kind, name = line.split("\t", 1)
+        name = name.strip()
+        if not name or name in _SELECTIVE_SKIP_NAMES:
+            continue
+        is_dir = kind.startswith("d")
+        rows.append((name, is_dir))
+    rows.sort(key=lambda t: (not t[1], t[0].lower()))
+    return rows, ""
+
+
+def pick_selective_upload_paths(
+    stdscr: "curses._CursesWindow",
+    server: core.Server,
+    local_root: Path,
+    remote_root: str,
+) -> Optional[List[str]]:
+    """
+    Two-pane browser: local (toggle upload) | remote (compare only).
+    Returns sorted relative paths to upload, or None if cancelled.
+    Space toggle · Enter open dir · ← up · a/n all/none in view · r confirm · Esc cancel
+    """
+    local_root = local_root.expanduser().resolve()
+    remote_root = normalize_remote_path(remote_root)
+    rel = ""
+    focus = 0
+    selected: Set[str] = set()
+    remote_err = ""
+    curses.curs_set(0)
+    core._curses_blocking_input(stdscr)
+
+    def local_abs() -> Path:
+        return local_root if not rel else local_root / rel
+
+    def remote_abs() -> str:
+        if not rel:
+            return remote_root
+        return f"{remote_root.rstrip('/')}/{rel}"
+
+    while True:
+        loc_rows = _list_local_dir_entries(local_abs())
+        rem_rows, remote_err = _list_remote_dir_entries(server, remote_abs())
+        rem_map = {n: d for n, d in rem_rows}
+        local_is_dir = {n: d for n, d in loc_rows}
+        remote_only = sorted(
+            (n for n, _ in rem_rows if n not in local_is_dir),
+            key=lambda n: (not rem_map.get(n, False), n.lower()),
+        )
+        # Focus navigates local rows only (selectable). Remote-only shown on right.
+        if not loc_rows:
+            focus = 0
+        else:
+            focus = max(0, min(focus, len(loc_rows) - 1))
+
+        stdscr.clear()
+        h, w = stdscr.getmaxyx()
+        mid = max(20, w // 2)
+        left_w = mid - 1
+        right_x = mid + 1
+        right_w = max(10, w - right_x - 1)
+
+        core._safe_add(
+            stdscr,
+            0,
+            0,
+            "Selective upload — Space toggle · Enter open · ← up · a/n · r run · Esc",
+            curses.A_BOLD,
+        )
+        path_line = f"rel: /{rel}" if rel else "rel: /"
+        core._safe_add(stdscr, 1, 0, path_line[: max(0, w - 1)], curses.A_DIM)
+        n_sel = len(selected)
+        core._safe_add(
+            stdscr,
+            2,
+            0,
+            f"selected: {n_sel} path(s)  ·  folder = full subtree  ·  remote compare-only",
+            curses.color_pair(2),
+        )
+
+        # Column headers
+        loc_hdr = f"Local  {local_abs()}"
+        rem_hdr = f"Remote {remote_abs()}"
+        core._safe_add(stdscr, 3, 0, loc_hdr[: left_w], curses.A_BOLD)
+        core._safe_add(stdscr, 3, right_x, rem_hdr[:right_w], curses.A_BOLD)
+        try:
+            for y in range(3, h - 1):
+                if mid < w:
+                    stdscr.addch(y, mid, curses.ACS_VLINE)
+        except curses.error:
+            pass
+
+        top = 4
+        visible = max(1, h - top - 2)
+        start_i = 0
+        if loc_rows:
+            start_i = max(0, min(focus - visible + 1, max(0, len(loc_rows) - visible)))
+
+        # Left: local rows
+        if not loc_rows:
+            core._safe_add(stdscr, top, 2, "(empty)", curses.A_DIM)
+        for row_i, (name, is_dir) in enumerate(loc_rows[start_i : start_i + visible]):
+            y = top + row_i
+            i = start_i + row_i
+            rel_path = _selective_rel_join(rel, name)
+            marked = rel_path in selected
+            mark = "[x]" if marked else "[ ]"
+            suffix = "/" if is_dir else ""
+            # Hint if also on remote
+            hint = ""
+            if name in rem_map:
+                hint = " ="
+            else:
+                hint = " +"  # local-only (new on prod if uploaded)
+            label = f"{mark} {name}{suffix}{hint}"
+            is_focus = i == focus
+            if is_focus:
+                try:
+                    stdscr.addnstr(
+                        y, 0, " " * left_w, left_w, curses.color_pair(1)
+                    )
+                except curses.error:
+                    pass
+                attr = curses.color_pair(1) | curses.A_BOLD
+            else:
+                attr = curses.A_NORMAL
+            core._safe_add(stdscr, y, 1, label[: max(0, left_w - 2)], attr)
+
+        # Right: align by name with visible local window + remote-only footer
+        for row_i, (name, is_dir) in enumerate(loc_rows[start_i : start_i + visible]):
+            y = top + row_i
+            if name in rem_map:
+                r_dir = rem_map[name]
+                suffix = "/" if r_dir else ""
+                rlabel = f"  {name}{suffix}"
+                attr = curses.A_DIM
+            else:
+                rlabel = "  —"
+                attr = curses.A_DIM
+            core._safe_add(stdscr, y, right_x, rlabel[:right_w], attr)
+
+        # Remote-only names (exist on prod, not in this local dir)
+        ro_y = top + min(visible, len(loc_rows)) + (1 if loc_rows else 0)
+        if remote_err:
+            core._safe_add(
+                stdscr,
+                min(ro_y, h - 2),
+                right_x,
+                remote_err[:right_w],
+                curses.A_DIM,
+            )
+        elif remote_only and ro_y < h - 1:
+            core._safe_add(
+                stdscr,
+                ro_y,
+                right_x,
+                "remote-only:"[:right_w],
+                curses.A_DIM,
+            )
+            for j, name in enumerate(remote_only[: max(0, h - 2 - ro_y)]):
+                y = ro_y + 1 + j
+                if y >= h - 1:
+                    break
+                suffix = "/" if rem_map.get(name) else ""
+                core._safe_add(
+                    stdscr,
+                    y,
+                    right_x,
+                    f"  {name}{suffix}"[:right_w],
+                    curses.A_DIM,
+                )
+
+        footer = "r = upload selected · Esc cancel"
+        core._safe_add(stdscr, h - 1, 0, footer[: max(0, w - 1)], curses.color_pair(2))
+        stdscr.refresh()
+
+        key = _getch_blocking(stdscr)
+        if key in (27, ord("q")):
+            return None
+        if key in (curses.KEY_UP, ord("k")):
+            if loc_rows:
+                focus = (focus - 1) % len(loc_rows)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            if loc_rows:
+                focus = (focus + 1) % len(loc_rows)
+        elif key in (curses.KEY_LEFT,):
+            if rel:
+                parent = str(Path(rel).parent)
+                rel = "" if parent in (".", "") else parent.replace("\\", "/")
+                focus = 0
+        elif key == ord(" "):
+            if loc_rows:
+                name, _is_dir = loc_rows[focus]
+                rp = _selective_rel_join(rel, name)
+                if rp in selected:
+                    selected.discard(rp)
+                else:
+                    selected.add(rp)
+        elif key in (ord("a"), ord("A")):
+            for name, _is_dir in loc_rows:
+                selected.add(_selective_rel_join(rel, name))
+        elif key in (ord("n"), ord("N")):
+            for name, _is_dir in loc_rows:
+                selected.discard(_selective_rel_join(rel, name))
+        elif key in (curses.KEY_ENTER, 10, 13):
+            if not loc_rows:
+                continue
+            name, is_dir = loc_rows[focus]
+            if is_dir:
+                rel = _selective_rel_join(rel, name)
+                focus = 0
+            else:
+                # Enter on file toggles
+                rp = _selective_rel_join(rel, name)
+                if rp in selected:
+                    selected.discard(rp)
+                else:
+                    selected.add(rp)
+        elif key in (ord("r"), ord("R")):
+            if not selected:
+                # flash status via brief message on header next loop
+                continue
+            return sorted(selected)
+
+
 def action_rsync_upload(server: core.Server) -> None:
     local = server.web_local
     remote = server.web_remote
@@ -2695,6 +2988,182 @@ def action_rsync_upload(server: core.Server) -> None:
         else:
             print(_c(_ANSI_RED, f"  chmod exit: {chmod_code}"))
         print()
+    _pause()
+
+
+def _expand_selective_upload_paths(
+    local_root: Path,
+    relative_paths: List[str],
+) -> Tuple[List[str], List[str]]:
+    """
+    Validate selection and expand directories to a full subtree path list.
+
+    Returns (selection_roots, files_from_paths).
+    files_from_paths includes every file and directory under each selected
+    folder (skipping _SELECTIVE_SKIP_NAMES), so openrsync/GNU --files-from
+    always uploads the whole tree even when recursion into listed dirs is weak.
+    """
+    local_root = local_root.expanduser().resolve()
+    roots: List[str] = []
+    expanded: Set[str] = set()
+
+    def add_rel(rel: str) -> None:
+        rel = rel.replace("\\", "/").strip().lstrip("/")
+        if rel:
+            expanded.add(rel)
+
+    for raw in relative_paths:
+        p = raw.replace("\\", "/").strip().lstrip("/")
+        if not p or p.startswith("../") or "/../" in f"/{p}/":
+            continue
+        abs_p = (local_root / p).resolve()
+        try:
+            abs_p.relative_to(local_root)
+        except ValueError:
+            continue
+        if not abs_p.exists():
+            continue
+        roots.append(p)
+        add_rel(p)
+        if not abs_p.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(abs_p, followlinks=False):
+            # Prune skipped directory names in-place
+            dirnames[:] = [d for d in dirnames if d not in _SELECTIVE_SKIP_NAMES]
+            base = Path(dirpath)
+            try:
+                rel_dir = base.relative_to(local_root).as_posix()
+            except ValueError:
+                continue
+            if rel_dir != ".":
+                add_rel(rel_dir)
+            for d in dirnames:
+                add_rel(f"{rel_dir}/{d}" if rel_dir != "." else d)
+            for f in filenames:
+                if f in _SELECTIVE_SKIP_NAMES:
+                    continue
+                add_rel(f"{rel_dir}/{f}" if rel_dir != "." else f)
+
+    # Stable unique roots (user selection order preserved)
+    seen_roots: Set[str] = set()
+    uniq_roots: List[str] = []
+    for r in roots:
+        if r not in seen_roots:
+            seen_roots.add(r)
+            uniq_roots.append(r)
+    return uniq_roots, sorted(expanded)
+
+
+def action_rsync_upload_selective(
+    server: core.Server,
+    relative_paths: List[str],
+) -> None:
+    """
+    Upload only the given relative paths (no --delete). Uses same progress HUD.
+    Selected folders always include their full subtree.
+    Optional chmod on uploaded selection roots only.
+    """
+    local = server.web_local
+    remote = server.web_remote
+    if not local or not remote or not relative_paths:
+        return
+    local_path = Path(local).expanduser().resolve()
+    if not local_path.is_dir():
+        print(f"Local path is not a directory: {local_path}")
+        _pause()
+        return
+    remote_n = normalize_remote_path(remote)
+    clean, transfer_paths = _expand_selective_upload_paths(local_path, relative_paths)
+    if not clean or not transfer_paths:
+        print(_c(_ANSI_YELLOW, "  No valid local paths to upload."))
+        _pause()
+        return
+
+    dest = f"{_ssh_target(server)}:{remote_n.rstrip('/')}/"
+    ssh_e = "ssh " + " ".join(shlex.quote(o) for o in _ssh_opts(server))
+    list_file = None
+    try:
+        fd, list_file = tempfile.mkstemp(prefix="ssh-gui-rsync-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for p in transfer_paths:
+                fh.write(p + "\n")
+        argv = [
+            "rsync",
+            "-avz",
+            "--files-from",
+            list_file,
+            # Explicit -r: transfer full contents of any directory still listed
+            "-r",
+            *_rsync_progress_flags(),
+            "-e",
+            ssh_e,
+            str(local_path) + os.sep,
+            dest,
+        ]
+        _print_info_panel(
+            "Rsync upload (selective)",
+            [
+                f"host:    {server.label}",
+                f"local:   {local_path}{os.sep}",
+                f"remote:  {dest}",
+                f"paths:   {len(clean)} selected → {len(transfer_paths)} "
+                "after folder expand (no --delete)",
+                "note:    selected folders include full subtree",
+                "after:   optional chmod on uploaded paths only",
+                "confirm: y to run · Enter/N cancels",
+            ],
+        )
+        print(_c(_ANSI_CYAN_DIM, "  Selected:"))
+        for p in clean[:40]:
+            marker = "/" if (local_path / p).is_dir() else ""
+            print(_c(_ANSI_CYAN_DIM, f"    · {p}{marker}"))
+        if len(clean) > 40:
+            print(_c(_ANSI_CYAN_DIM, f"    · … +{len(clean) - 40} more"))
+        print()
+        if not _confirm_yn("Upload selected paths (folders = full subtree)?", default_yes=False):
+            return
+        try:
+            code = run_rsync_pretty(argv, server, direction="upload")
+        except KeyboardInterrupt:
+            print(f"\n{_CANCEL_HINT}")
+            return
+        if code != 0:
+            _pause()
+            return
+        if _confirm_yn(
+            "Apply permission preset on uploaded path(s)?",
+            default_yes=False,
+        ):
+            # chmod each selection root under remote (find recurses into folders)
+            parts: List[str] = []
+            for p in clean:
+                rp = shlex.quote(f"{remote_n.rstrip('/')}/{p}")
+                parts.append(
+                    f"( [ -d {rp} ] && find {rp} -type d -exec chmod {PERM_PRESET_DIRS} {{}} +; "
+                    f"[ -e {rp} ] && find {rp} -type f -exec chmod {PERM_PRESET_FILES} {{}} +; true )"
+                )
+            cmd = " && ".join(parts) if parts else "true"
+            print(_c(_ANSI_CYAN_DIM, "  Applying permission preset on selection…"))
+            try:
+                chmod_code, used_sudo = ssh_remote_sudo_fallback(
+                    server, cmd, interactive=True
+                )
+            except KeyboardInterrupt:
+                print(f"\n{_CANCEL_HINT}")
+                return
+            if used_sudo:
+                print(_c(_ANSI_CYAN_DIM, "  chmod used: sudo -S"))
+            if chmod_code == 0:
+                _print_success_line("[success] permissions applied")
+            else:
+                print(_c(_ANSI_RED, f"  chmod exit: {chmod_code}"))
+            print()
+    finally:
+        if list_file:
+            try:
+                os.unlink(list_file)
+            except OSError:
+                pass
     _pause()
 
 
@@ -3484,38 +3953,57 @@ def host_actions_menu(
             has_vendor = False
             status = "Set web_remote (and web_local) in Edit (e) to enable actions."
 
+        # Global toggles from [⛯] Settings (apply to ALL hosts)
+        toggles = core.action_toggles(config_path)
+        show_git = toggles.get("git", True)
+        show_deploy = toggles.get("deploy", True)
+        show_vendor = toggles.get("vendor", True)
+        show_mysql = toggles.get("mysql", True)
+
         # Selectable actions only (section labels are visual)
         # (id, label, enabled)
         git_actions: List[Tuple[str, str, bool]] = []
-        if is_git:
-            git_actions.append(("git_pull", "Pull", True))
-            git_actions.append(("git_log", "History", True))
-        elif has_remote:
-            git_actions.append(("git_pull", "Pull  (not a git repo)", False))
-            git_actions.append(("git_log", "History  (not a git repo)", False))
-        else:
-            git_actions.append(("git_pull", "Pull  (set web_remote in Edit)", False))
-            git_actions.append(("git_log", "History  (set web_remote in Edit)", False))
+        if show_git:
+            if is_git:
+                git_actions.append(("git_pull", "Pull", True))
+                git_actions.append(("git_log", "History", True))
+            elif has_remote:
+                git_actions.append(("git_pull", "Pull  (not a git repo)", False))
+                git_actions.append(("git_log", "History  (not a git repo)", False))
+            else:
+                git_actions.append(("git_pull", "Pull  (set web_remote in Edit)", False))
+                git_actions.append(("git_log", "History  (set web_remote in Edit)", False))
 
         deploy_actions: List[Tuple[str, str, bool]] = []
-        if can_upload:
-            deploy_actions.append(("upload", "Rsync upload + fix permissions", True))
-            deploy_actions.append(("download", "Rsync download", True))
-        else:
-            deploy_actions.append(
-                ("upload", "Rsync upload + fix permissions  (set web_local + web_remote in Edit)", False)
-            )
-            deploy_actions.append(
-                ("download", "Rsync download  (set web_local + web_remote in Edit)", False)
-            )
-        if can_chmod:
-            deploy_actions.append(("chmod", "Fix permissions only (dirs 755 / files 644)", True))
-        else:
-            deploy_actions.append(("chmod", "Fix permissions only  (set web_remote in Edit)", False))
+        if show_deploy:
+            if can_upload:
+                deploy_actions.append(("upload", "Rsync upload + fix permissions", True))
+                deploy_actions.append(
+                    ("upload_selective", "Rsync upload (selective)", True)
+                )
+                deploy_actions.append(("download", "Rsync download", True))
+            else:
+                deploy_actions.append(
+                    ("upload", "Rsync upload + fix permissions  (set web_local + web_remote in Edit)", False)
+                )
+                deploy_actions.append(
+                    (
+                        "upload_selective",
+                        "Rsync upload (selective)  (set web_local + web_remote in Edit)",
+                        False,
+                    )
+                )
+                deploy_actions.append(
+                    ("download", "Rsync download  (set web_local + web_remote in Edit)", False)
+                )
+            if can_chmod:
+                deploy_actions.append(("chmod", "Fix permissions only (dirs 755 / files 644)", True))
+            else:
+                deploy_actions.append(("chmod", "Fix permissions only  (set web_remote in Edit)", False))
 
         # Vendor group only when remote web_remote/vendor exists
         vendor_actions: List[Tuple[str, str, bool]] = []
-        if has_vendor:
+        if show_vendor and has_vendor:
             can_db_xfer = bool(has_local)
             vendor_actions = [
                 ("drush_cr", "Rebuild cache", True),
@@ -3535,7 +4023,7 @@ def host_actions_menu(
 
         # MySQL group when web_remote is set (raw mysqldump/mysql)
         mysql_actions: List[Tuple[str, str, bool]] = []
-        if has_remote:
+        if show_mysql and has_remote:
             can_db_xfer = bool(has_local)
             mysql_actions = [
                 ("mysql_clear_cache", "Clear cache", True),
@@ -3562,12 +4050,13 @@ def host_actions_menu(
         deploy_n = len(deploy_actions)
         vendor_n = len(vendor_actions)
         mysql_n = len(mysql_actions)
-        display: List[Tuple[str, Any]] = [
-            ("section", "Git"),
-            *[("item", i) for i in range(git_n)],
-            ("section", "Deploy"),
-            *[("item", git_n + i) for i in range(deploy_n)],
-        ]
+        display: List[Tuple[str, Any]] = []
+        if git_n:
+            display.append(("section", "Git"))
+            display.extend(("item", i) for i in range(git_n))
+        if deploy_n:
+            display.append(("section", "Deploy"))
+            display.extend(("item", git_n + i) for i in range(deploy_n))
         if vendor_n:
             display.append(("section", "Vendor"))
             display.extend(("item", git_n + deploy_n + i) for i in range(vendor_n))
@@ -3674,6 +4163,21 @@ def host_actions_menu(
                 finally:
                     _resume_curses(stdscr)
                 status = "Upload finished."
+            elif action == "upload_selective":
+                local_root = Path(server.web_local or "").expanduser()
+                remote_root = normalize_remote_path(server.web_remote or "")
+                picked = pick_selective_upload_paths(
+                    stdscr, server, local_root, remote_root
+                )
+                if picked:
+                    _suspend_curses(stdscr)
+                    try:
+                        action_rsync_upload_selective(server, picked)
+                    finally:
+                        _resume_curses(stdscr)
+                    status = f"Selective upload finished ({len(picked)} path(s))."
+                else:
+                    status = "Selective upload cancelled."
             elif action == "download":
                 _suspend_curses(stdscr)
                 try:

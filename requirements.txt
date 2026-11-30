@@ -1,1 +1,4 @@
 PyYAML>=6.0
+# Vault: Argon2id KDF + AES-256-GCM (stdlib lacks portable scrypt/AES-GCM on macOS LibreSSL)
+argon2-cffi>=23.1.0
+cryptography>=42.0.0

@@ -20,7 +20,13 @@
 #   mysql_host  (optional) MySQL host for raw dump/import (default 127.0.0.1)
 #   mysql_db    (optional) MySQL database name
 #   mysql_user  (optional) MySQL username
-#   mysql_pass  (optional) MySQL password — plaintext; prefer Vendor/Drush when possible
+#   mysql_pass  (optional) MySQL password — prefer Vendor/Drush when possible
+#
+# Secrets (pass / git_token / mysql_pass) are encrypted at rest with your
+# passphrase (Argon2id → AES-GCM) once the vault is set up. Hostnames, paths,
+# and labels stay plaintext for inventory readability. On first start with
+# plaintext secrets, ssh-gui prompts for a new passphrase (confirm twice).
+# Reserved top-level key `_ssh_gui` holds vault metadata + Settings.
 #
 # DB dumps (Vendor/MySQL Export) land in <web_local>/db-dumps/*.sql.gz
 # Never commit dumps or real mysql_pass / git_token values.
