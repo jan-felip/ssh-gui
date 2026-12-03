@@ -248,6 +248,62 @@ def _ssh_opts(server: core.Server) -> List[str]:
     return opts
 
 
+def _rsync_ssh_argv(server: core.Server) -> List[str]:
+    """
+    ssh argv for rsync -e transport.
+
+    Hardened vs interactive SSH:
+    - no TTY (rsync protocol must not ride a PTY)
+    - ServerAlive* so mid-transfer stalls do not silently die
+    - IPQoS=none — macOS default QoS is a known cause of SSH resets
+      that surface as openrsync “child exited with status 10” (socket I/O)
+    """
+    argv = [
+        "ssh",
+        "-T",
+        "-o",
+        "RequestTTY=no",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+        "-o",
+        "ConnectTimeout=30",
+        "-o",
+        "IPQoS=none",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-p",
+        str(server.port),
+    ]
+    if server.identity:
+        argv.extend(["-i", server.identity, "-o", "BatchMode=yes"])
+    elif core.uses_yaml_password(server):
+        argv.extend(
+            [
+                "-o",
+                "PreferredAuthentications=password,keyboard-interactive",
+                "-o",
+                "PubkeyAuthentication=no",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+            ]
+        )
+    else:
+        argv.extend(["-o", "BatchMode=yes"])
+    return argv
+
+
+def _rsync_ssh_e(server: core.Server) -> str:
+    """Shell string for rsync -e."""
+    return " ".join(shlex.quote(a) for a in _rsync_ssh_argv(server))
+
+
+def _rsync_reliability_flags() -> List[str]:
+    """I/O + connect timeouts (openrsync and GNU both accept these)."""
+    return ["--timeout=120", "--contimeout=30"]
+
+
 def run_argv(argv: List[str], server: core.Server, interactive: bool = True) -> int:
     """Run argv; auto-type YAML password when needed."""
     password = server.password if core.uses_yaml_password(server) else None
@@ -767,6 +823,38 @@ def _rsync_progress_flags() -> List[str]:
     return ["--progress", "-h"]
 
 
+def _rsync_is_noise_line(line: str) -> bool:
+    """
+    openrsync/SSH chatter that must never become the HUD 'file:' line.
+    Typical: rsync(123): warning: child 456 exited with status 10
+    """
+    s = line.strip()
+    if not s:
+        return False
+    low = s.lower()
+    if "exited with status" in low and "child" in low:
+        return True
+    if re.match(r"^rsync\(\d+\):\s*(warning|error):", low):
+        return True
+    if low.startswith("rsync: ") or low.startswith("rsync error:"):
+        return True
+    if low.startswith("warning: ") or low.startswith("error: "):
+        return True
+    if "connection reset" in low or "broken pipe" in low:
+        return True
+    if "permission denied" in low and "rsync" in low:
+        return True
+    return False
+
+
+def _rsync_socket_glitch(code: int, warnings: List[str]) -> bool:
+    """True when exit/warnings look like transient SSH/socket I/O (status 10)."""
+    if code == 10:
+        return True
+    blob = " ".join(warnings).lower()
+    return "status 10" in blob or "error in socket" in blob or "connection reset" in blob
+
+
 def _rsync_term_width() -> int:
     try:
         return max(48, shutil.get_terminal_size((80, 24)).columns)
@@ -959,10 +1047,11 @@ def _drive_rsync_hud(
     chunks: Iterator[str],
     *,
     direction: str = "upload",
-) -> List[str]:
+) -> Tuple[List[str], List[str]]:
     """
     Consume rsync output: keep a fixed progress bar + one current-file line.
-    Returns trailing meta lines (sent/total/speedup) for the footer.
+    Returns (meta_tail, warnings) — warnings are openrsync/SSH noise filtered
+    out of the file line.
     """
     state: Dict[str, Any] = {"drawn": False}
     current_name = ""
@@ -970,6 +1059,7 @@ def _drive_rsync_hud(
     pct = 100 if direction == "download" else 0
     rate, eta, extra = "—", "—", ""
     meta_tail: List[str] = []
+    warnings: List[str] = []
     saw_progress = False
     # Seed empty HUD so the UI is visible before first progress tick
     _rsync_hud_draw(
@@ -997,6 +1087,10 @@ def _drive_rsync_hud(
             continue
 
         stripped = line.strip()
+        if _rsync_is_noise_line(stripped):
+            if stripped not in warnings:
+                warnings.append(stripped)
+            continue
         if _rsync_is_meta_line(stripped):
             # Keep summary for after HUD; ignore list-building chatter mid-run
             low = stripped.lower()
@@ -1036,14 +1130,14 @@ def _drive_rsync_hud(
             extra=extra,
             filename=current_name or "done",
         )
-    return meta_tail
+    return meta_tail, warnings
 
 
 def _run_rsync_pretty_pipe(
     argv: List[str],
     *,
     direction: str = "upload",
-) -> Tuple[int, List[str]]:
+) -> Tuple[int, List[str], List[str]]:
     try:
         proc = subprocess.Popen(
             argv,
@@ -1054,10 +1148,10 @@ def _run_rsync_pretty_pipe(
         )
     except OSError as exc:
         print(_c(_ANSI_RED, f"  failed to start rsync: {exc}"))
-        return 127, []
+        return 127, [], []
     assert proc.stdout is not None
     try:
-        meta = _drive_rsync_hud(
+        meta, warnings = _drive_rsync_hud(
             _iter_rsync_output_chunks(proc.stdout), direction=direction
         )
         code = proc.wait()
@@ -1074,7 +1168,7 @@ def _run_rsync_pretty_pipe(
             except OSError:
                 pass
         raise
-    return code, meta
+    return code, meta, warnings
 
 
 def _run_rsync_pretty_pty(
@@ -1082,7 +1176,7 @@ def _run_rsync_pretty_pty(
     password: str,
     *,
     direction: str = "upload",
-) -> Tuple[int, List[str]]:
+) -> Tuple[int, List[str], List[str]]:
     """Password hosts: PTY for SSH auth, same fixed HUD as pipe mode."""
     import errno
     import pty
@@ -1146,8 +1240,9 @@ def _run_rsync_pretty_pty(
         return data
 
     meta: List[str] = []
+    warnings: List[str] = []
     try:
-        meta = _drive_rsync_hud(
+        meta, warnings = _drive_rsync_hud(
             _iter_rsync_read_chunks(read_fn), direction=direction
         )
     except KeyboardInterrupt:
@@ -1166,8 +1261,22 @@ def _run_rsync_pretty_pty(
         try:
             _exited, child_status = os.waitpid(pid, 0)
         except ChildProcessError:
-            return 1, meta
-    return _exit_status_code(child_status), meta
+            return 1, meta, warnings
+    return _exit_status_code(child_status), meta, warnings
+
+
+def _run_rsync_once(
+    argv: List[str],
+    server: core.Server,
+    *,
+    direction: str,
+) -> Tuple[int, List[str], List[str]]:
+    if core.uses_yaml_password(server):
+        assert server.password is not None
+        return _run_rsync_pretty_pty(
+            argv, server.password, direction=direction
+        )
+    return _run_rsync_pretty_pipe(argv, direction=direction)
 
 
 def run_rsync_pretty(
@@ -1182,6 +1291,7 @@ def run_rsync_pretty(
     Password hosts use PTY auth with the same HUD.
 
     direction: "upload" fills the bar; "download" shrinks it (prod→local).
+    Retries once on transient SSH/socket status 10 (common on macOS openrsync).
     """
     if direction not in ("upload", "download"):
         direction = "upload"
@@ -1191,14 +1301,28 @@ def run_rsync_pretty(
     print(_c(_ANSI_CYAN, "-" * 56))
 
     meta: List[str] = []
+    warnings: List[str] = []
     try:
-        if core.uses_yaml_password(server):
-            assert server.password is not None
-            code, meta = _run_rsync_pretty_pty(
-                argv, server.password, direction=direction
+        code, meta, warnings = _run_rsync_once(argv, server, direction=direction)
+        if code != 0 and _rsync_socket_glitch(code, warnings):
+            print()
+            print(
+                _c(
+                    _ANSI_YELLOW,
+                    "  SSH/socket glitch (status 10). Retrying once…",
+                )
             )
-        else:
-            code, meta = _run_rsync_pretty_pipe(argv, direction=direction)
+            print(_c(_ANSI_CYAN, "-" * 56))
+            code2, meta2, warn2 = _run_rsync_once(
+                argv, server, direction=direction
+            )
+            # Prefer second attempt outcome; keep unique warnings
+            code = code2
+            if meta2:
+                meta = meta2
+            for w in warn2:
+                if w not in warnings:
+                    warnings.append(w)
     except KeyboardInterrupt:
         print(f"\n{_CANCEL_HINT}")
         raise
@@ -1206,11 +1330,29 @@ def run_rsync_pretty(
     print(_c(_ANSI_CYAN, "-" * 56))
     for line in meta:
         print(_colorize_rsync_name_line(line))
+    for w in warnings:
+        print(_c(_ANSI_YELLOW, f"  ! {w}"))
     if code == 0:
         print()  # blank row above success
         _print_success_line("[success] rsync finished")
+        if any("status 10" in w.lower() for w in warnings):
+            print(
+                _c(
+                    _ANSI_CYAN_DIM,
+                    "  note: openrsync reported a transient SSH child warning; "
+                    "transfer completed OK",
+                )
+            )
     else:
         print(_c(_ANSI_RED, f"  rsync exit: {code}"))
+        if _rsync_socket_glitch(code, warnings):
+            print(
+                _c(
+                    _ANSI_YELLOW,
+                    "  hint: status 10 = SSH/socket I/O (macOS openrsync). "
+                    "Check network; IPQoS/keepalive flags are already set.",
+                )
+            )
     print()
     return code
 
@@ -1222,8 +1364,16 @@ def _rsync_file(
     dest: str,
 ) -> int:
     """rsync a single file (src/dest may be local paths or user@host:path)."""
-    ssh_e = "ssh " + " ".join(shlex.quote(o) for o in _ssh_opts(server))
-    argv = ["rsync", "-avz", *_rsync_progress_flags(), "-e", ssh_e, src, dest]
+    argv = [
+        "rsync",
+        "-avz",
+        *_rsync_reliability_flags(),
+        *_rsync_progress_flags(),
+        "-e",
+        _rsync_ssh_e(server),
+        src,
+        dest,
+    ]
     # Heuristic: remote in src → download; remote in dest → upload
     direction = "download" if "@" in src.split(":", 1)[0] else "upload"
     return run_rsync_pretty(argv, server, direction=direction)
@@ -2639,7 +2789,7 @@ def action_fix_permissions(server: core.Server) -> None:
     _pause()
 
 
-# Names skipped in selective-upload directory browsers (noise / huge trees).
+# Names skipped in selective upload/download browsers and subtree expand.
 _SELECTIVE_SKIP_NAMES = frozenset(
     {
         ".git",
@@ -2944,14 +3094,14 @@ def action_rsync_upload(server: core.Server) -> None:
 
     src = str(local_path) + os.sep
     dest = f"{_ssh_target(server)}:{remote.rstrip('/')}/"
-    ssh_e = "ssh " + " ".join(shlex.quote(o) for o in _ssh_opts(server))
     argv = [
         "rsync",
         "-avz",
         "--delete",
+        *_rsync_reliability_flags(),
         *_rsync_progress_flags(),
         "-e",
-        ssh_e,
+        _rsync_ssh_e(server),
         src,
         dest,
     ]
@@ -3080,7 +3230,6 @@ def action_rsync_upload_selective(
         return
 
     dest = f"{_ssh_target(server)}:{remote_n.rstrip('/')}/"
-    ssh_e = "ssh " + " ".join(shlex.quote(o) for o in _ssh_opts(server))
     list_file = None
     try:
         fd, list_file = tempfile.mkstemp(prefix="ssh-gui-rsync-", suffix=".txt")
@@ -3094,9 +3243,10 @@ def action_rsync_upload_selective(
             list_file,
             # Explicit -r: transfer full contents of any directory still listed
             "-r",
+            *_rsync_reliability_flags(),
             *_rsync_progress_flags(),
             "-e",
-            ssh_e,
+            _rsync_ssh_e(server),
             str(local_path) + os.sep,
             dest,
         ]
@@ -3158,6 +3308,499 @@ def action_rsync_upload_selective(
             else:
                 print(_c(_ANSI_RED, f"  chmod exit: {chmod_code}"))
             print()
+    finally:
+        if list_file:
+            try:
+                os.unlink(list_file)
+            except OSError:
+                pass
+    _pause()
+
+
+def pick_selective_download_paths(
+    stdscr: "curses._CursesWindow",
+    server: core.Server,
+    local_root: Path,
+    remote_root: str,
+) -> Optional[List[str]]:
+    """
+    Two-pane browser: remote (toggle download) | local (compare only).
+    Mirrors selective upload with panes swapped for prod → local.
+
+    Performance: remote listings are cached per relative dir (SSH only on
+    enter/up into a new folder). Local listings cached the same way. Arrow /
+    Space / a/n redraw from cache without remote calls.
+    """
+    local_root = local_root.expanduser().resolve()
+    remote_root = normalize_remote_path(remote_root)
+    rel = ""
+    focus = 0
+    selected: Set[str] = set()
+    # Cache key = rel path ("" for roots)
+    rem_cache: Dict[str, Tuple[List[Tuple[str, bool]], str]] = {}
+    loc_cache: Dict[str, List[Tuple[str, bool]]] = {}
+    rem_rows: List[Tuple[str, bool]] = []
+    loc_rows: List[Tuple[str, bool]] = []
+    remote_err = ""
+    prev_focus = -1
+    prev_start = -1
+    prev_sel_n = -1
+    curses.curs_set(0)
+    core._curses_blocking_input(stdscr)
+
+    def local_abs_for(r: str) -> Path:
+        return local_root if not r else local_root / r
+
+    def remote_abs_for(r: str) -> str:
+        if not r:
+            return remote_root
+        return f"{remote_root.rstrip('/')}/{r}"
+
+    def ensure_listings(force_remote: bool = False) -> None:
+        nonlocal rem_rows, loc_rows, remote_err
+        if rel not in loc_cache:
+            la = local_abs_for(rel)
+            loc_cache[rel] = (
+                _list_local_dir_entries(la) if la.is_dir() else []
+            )
+        loc_rows = loc_cache[rel]
+        if force_remote or rel not in rem_cache:
+            # Brief status so SSH wait does not look frozen
+            try:
+                h, w = stdscr.getmaxyx()
+                core._safe_add(
+                    stdscr,
+                    2,
+                    0,
+                    ("Listing remote…" + (" " * max(0, w - 16)))[: max(0, w - 1)],
+                    curses.color_pair(2),
+                )
+                stdscr.refresh()
+            except curses.error:
+                pass
+            rem_cache[rel] = _list_remote_dir_entries(server, remote_abs_for(rel))
+        rem_rows, remote_err = rem_cache[rel]
+
+    def paint(*, chrome: bool) -> None:
+        nonlocal prev_focus, prev_start, prev_sel_n
+        h, w = stdscr.getmaxyx()
+        mid = max(20, w // 2)
+        left_w = mid - 1
+        right_x = mid + 1
+        right_w = max(10, w - right_x - 1)
+        top = 4
+        visible = max(1, h - top - 2)
+
+        loc_map = {n: d for n, d in loc_rows}
+        rem_is_dir = {n: d for n, d in rem_rows}
+        local_only = sorted(
+            (n for n, _ in loc_rows if n not in rem_is_dir),
+            key=lambda n: (not loc_map.get(n, False), n.lower()),
+        )
+        start_i = 0
+        if rem_rows:
+            start_i = max(
+                0, min(focus - visible + 1, max(0, len(rem_rows) - visible))
+            )
+
+        # Full chrome only when directory changes (or first paint)
+        if chrome:
+            stdscr.clear()
+            core._safe_add(
+                stdscr,
+                0,
+                0,
+                "Selective download — Space toggle · Enter open · ← up · a/n · r run · Esc",
+                curses.A_BOLD,
+            )
+            path_line = f"rel: /{rel}" if rel else "rel: /"
+            core._safe_add(stdscr, 1, 0, path_line[: max(0, w - 1)], curses.A_DIM)
+            rem_hdr = f"Remote  {remote_abs_for(rel)}"
+            loc_hdr = f"Local {local_abs_for(rel)}"
+            core._safe_add(stdscr, 3, 0, rem_hdr[: left_w], curses.A_BOLD)
+            core._safe_add(stdscr, 3, right_x, loc_hdr[:right_w], curses.A_BOLD)
+            try:
+                for y in range(3, h - 1):
+                    if mid < w:
+                        stdscr.addch(y, mid, curses.ACS_VLINE)
+            except curses.error:
+                pass
+            footer = "r = download selected · Esc cancel"
+            core._safe_add(
+                stdscr, h - 1, 0, footer[: max(0, w - 1)], curses.color_pair(2)
+            )
+
+        # Selection count line (cheap; always refresh)
+        n_sel = len(selected)
+        if chrome or n_sel != prev_sel_n:
+            core._safe_add(
+                stdscr,
+                2,
+                0,
+                (
+                    f"selected: {n_sel} path(s)  ·  folder = full subtree  ·  "
+                    "local compare-only"
+                    + (" " * 8)
+                )[: max(0, w - 1)],
+                curses.color_pair(2),
+            )
+            prev_sel_n = n_sel
+
+        # Clear list region when scrolling or chrome refresh
+        if chrome or start_i != prev_start:
+            for y in range(top, h - 1):
+                try:
+                    stdscr.addnstr(y, 0, " " * left_w, left_w)
+                    stdscr.addnstr(y, right_x, " " * right_w, right_w)
+                    if mid < w:
+                        stdscr.addch(y, mid, curses.ACS_VLINE)
+                except curses.error:
+                    pass
+
+        if not rem_rows:
+            msg = remote_err or "(empty)"
+            core._safe_add(stdscr, top, 2, msg[: max(0, left_w - 2)], curses.A_DIM)
+        else:
+            # When only focus moved inside the same window, redraw just 2 rows
+            if (
+                not chrome
+                and start_i == prev_start
+                and prev_focus >= start_i
+                and prev_focus < start_i + visible
+                and focus >= start_i
+                and focus < start_i + visible
+                and prev_focus != focus
+                and prev_sel_n == n_sel
+            ):
+                redraw_idxs = {prev_focus, focus}
+            else:
+                redraw_idxs = set(range(start_i, start_i + min(visible, len(rem_rows))))
+
+            for i in sorted(redraw_idxs):
+                if i < start_i or i >= start_i + visible or i >= len(rem_rows):
+                    continue
+                y = top + (i - start_i)
+                name, is_dir = rem_rows[i]
+                rel_path = _selective_rel_join(rel, name)
+                mark = "[x]" if rel_path in selected else "[ ]"
+                suffix = "/" if is_dir else ""
+                hint = " =" if name in loc_map else " +"
+                label = f"{mark} {name}{suffix}{hint}"
+                is_focus = i == focus
+                if is_focus:
+                    try:
+                        stdscr.addnstr(
+                            y, 0, " " * left_w, left_w, curses.color_pair(1)
+                        )
+                    except curses.error:
+                        pass
+                    attr = curses.color_pair(1) | curses.A_BOLD
+                else:
+                    try:
+                        stdscr.addnstr(y, 0, " " * left_w, left_w)
+                        if mid < w:
+                            stdscr.addch(y, mid, curses.ACS_VLINE)
+                    except curses.error:
+                        pass
+                    attr = curses.A_NORMAL
+                core._safe_add(stdscr, y, 1, label[: max(0, left_w - 2)], attr)
+                if name in loc_map:
+                    llabel = f"  {name}{'/' if loc_map[name] else ''}"
+                else:
+                    llabel = "  —"
+                core._safe_add(stdscr, y, right_x, llabel[:right_w], curses.A_DIM)
+
+        lo_y = top + min(visible, len(rem_rows)) + (1 if rem_rows else 0)
+        if chrome or start_i != prev_start:
+            if remote_err and rem_rows:
+                core._safe_add(
+                    stdscr,
+                    min(lo_y, h - 2),
+                    1,
+                    remote_err[: max(0, left_w - 2)],
+                    curses.A_DIM,
+                )
+            elif local_only and lo_y < h - 1:
+                core._safe_add(
+                    stdscr,
+                    lo_y,
+                    right_x,
+                    "local-only:"[:right_w],
+                    curses.A_DIM,
+                )
+                for j, name in enumerate(local_only[: max(0, h - 2 - lo_y)]):
+                    y = lo_y + 1 + j
+                    if y >= h - 1:
+                        break
+                    suffix = "/" if loc_map.get(name) else ""
+                    core._safe_add(
+                        stdscr,
+                        y,
+                        right_x,
+                        f"  {name}{suffix}"[:right_w],
+                        curses.A_DIM,
+                    )
+
+        prev_focus = focus
+        prev_start = start_i
+        stdscr.refresh()
+
+    # Initial load
+    ensure_listings(force_remote=True)
+    if rem_rows:
+        focus = 0
+    paint(chrome=True)
+
+    while True:
+        key = _getch_blocking(stdscr)
+        if key in (27, ord("q")):
+            return None
+
+        moved_dir = False
+        sel_changed = False
+        focus_changed = False
+
+        if key in (curses.KEY_UP, ord("k")):
+            if rem_rows:
+                focus = (focus - 1) % len(rem_rows)
+                focus_changed = True
+        elif key in (curses.KEY_DOWN, ord("j")):
+            if rem_rows:
+                focus = (focus + 1) % len(rem_rows)
+                focus_changed = True
+        elif key in (curses.KEY_LEFT,):
+            if rel:
+                parent = str(Path(rel).parent)
+                rel = "" if parent in (".", "") else parent.replace("\\", "/")
+                focus = 0
+                moved_dir = True
+        elif key == ord(" "):
+            if rem_rows:
+                name, _is_dir = rem_rows[focus]
+                rp = _selective_rel_join(rel, name)
+                if rp in selected:
+                    selected.discard(rp)
+                else:
+                    selected.add(rp)
+                sel_changed = True
+        elif key in (ord("a"), ord("A")):
+            for name, _is_dir in rem_rows:
+                selected.add(_selective_rel_join(rel, name))
+            sel_changed = True
+        elif key in (ord("n"), ord("N")):
+            for name, _is_dir in rem_rows:
+                selected.discard(_selective_rel_join(rel, name))
+            sel_changed = True
+        elif key in (curses.KEY_ENTER, 10, 13):
+            if not rem_rows:
+                continue
+            name, is_dir = rem_rows[focus]
+            if is_dir:
+                rel = _selective_rel_join(rel, name)
+                focus = 0
+                moved_dir = True
+            else:
+                rp = _selective_rel_join(rel, name)
+                if rp in selected:
+                    selected.discard(rp)
+                else:
+                    selected.add(rp)
+                sel_changed = True
+        elif key in (ord("r"), ord("R")):
+            if not selected:
+                continue
+            return sorted(selected)
+        else:
+            continue
+
+        if moved_dir:
+            ensure_listings(force_remote=False)  # cache hit if visited before
+            if rem_rows:
+                focus = max(0, min(focus, len(rem_rows) - 1))
+            else:
+                focus = 0
+            paint(chrome=True)
+            continue
+
+        if sel_changed:
+            # Toggle marks need row redraw; force full list strip when a/n
+            prev_focus = -1  # disable 2-row shortcut so marks refresh
+            paint(chrome=False)
+            continue
+
+        if focus_changed:
+            paint(chrome=False)
+
+
+def _selective_prune_find_expr() -> str:
+    """GNU find prune expression for _SELECTIVE_SKIP_NAMES."""
+    parts = [f"-name {shlex.quote(n)}" for n in sorted(_SELECTIVE_SKIP_NAMES)]
+    return "\\( " + " -o ".join(parts) + " \\) -prune"
+
+
+def _expand_selective_download_paths(
+    server: core.Server,
+    remote_root: str,
+    relative_paths: List[str],
+) -> Tuple[List[str], List[str], str]:
+    """
+    Validate remote selection and expand directories to a full subtree path list.
+
+    Returns (selection_roots, files_from_paths, error).
+    Expansion runs once over SSH so openrsync --files-from gets every descendant.
+    """
+    remote_root = normalize_remote_path(remote_root)
+    roots: List[str] = []
+    for raw in relative_paths:
+        p = raw.replace("\\", "/").strip().lstrip("/")
+        if not p or p.startswith("../") or "/../" in f"/{p}/":
+            continue
+        if p not in roots:
+            roots.append(p)
+    if not roots:
+        return [], [], "No valid paths selected."
+
+    # One remote script: emit "ROOT\\trel" then "PATH\\trel" lines
+    root_q = shlex.quote(remote_root)
+    prune = _selective_prune_find_expr()
+    lines = [
+        "set +e",
+        f"root={root_q}",
+        'emit_root() { printf "ROOT\\t%s\\n" "$1"; }',
+        'emit_path() { printf "PATH\\t%s\\n" "$1"; }',
+    ]
+    for p in roots:
+        pq = shlex.quote(p)
+        lines.append(f"rel={pq}")
+        lines.append('target="$root/$rel"')
+        lines.append(
+            'if [ -f "$target" ] || [ -L "$target" ]; then '
+            'emit_root "$rel"; emit_path "$rel"; '
+            'elif [ -d "$target" ]; then '
+            'emit_root "$rel"; emit_path "$rel"; '
+            f'find "$target" -mindepth 1 {prune} -o -print 2>/dev/null | '
+            'while IFS= read -r f; do '
+            'case "$f" in "$root"/*) emit_path "${f#"$root"/}" ;; esac; '
+            "done; "
+            'else printf "MISS\\t%s\\n" "$rel"; fi'
+        )
+    cmd = "\n".join(lines)
+    code, out, _sudo = ssh_remote_capture_sudo_fallback(
+        server, cmd, timeout=120.0, always_retry=True
+    )
+    payload = _ssh_out_payload(out)
+    if code != 0 and not payload.strip():
+        return [], [], (f"Remote expand failed (exit {code})")[:120]
+
+    found_roots: List[str] = []
+    expanded: Set[str] = set()
+    missing: List[str] = []
+    for raw in payload.splitlines():
+        line = raw.strip()
+        if not line or "\t" not in line:
+            continue
+        kind, path = line.split("\t", 1)
+        path = path.replace("\\", "/").strip().lstrip("/")
+        if not path or path.startswith("../") or "/../" in f"/{path}/":
+            continue
+        if kind == "ROOT":
+            if path not in found_roots:
+                found_roots.append(path)
+            expanded.add(path)
+        elif kind == "PATH":
+            # Skip if any path component is in skip set
+            if any(part in _SELECTIVE_SKIP_NAMES for part in path.split("/")):
+                continue
+            expanded.add(path)
+        elif kind == "MISS":
+            missing.append(path)
+
+    if not found_roots or not expanded:
+        hint = ""
+        if missing:
+            hint = f" Missing: {', '.join(missing[:5])}"
+        return [], [], ("No valid remote paths to download." + hint)[:160]
+    return found_roots, sorted(expanded), ""
+
+
+def action_rsync_download_selective(
+    server: core.Server,
+    relative_paths: List[str],
+) -> None:
+    """
+    Download only the given remote relative paths (no --delete).
+    Selected folders always include their full subtree.
+    Progress HUD uses direction=download (shrinking bar).
+    """
+    local = server.web_local
+    remote = server.web_remote
+    if not local or not remote or not relative_paths:
+        return
+    local_path = Path(local).expanduser().resolve()
+    try:
+        local_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Cannot create local dir: {exc}")
+        _pause()
+        return
+    remote_n = normalize_remote_path(remote)
+    clean, transfer_paths, err = _expand_selective_download_paths(
+        server, remote_n, relative_paths
+    )
+    if err or not clean or not transfer_paths:
+        print(_c(_ANSI_YELLOW, f"  {err or 'No valid remote paths to download.'}"))
+        _pause()
+        return
+
+    src = f"{_ssh_target(server)}:{remote_n.rstrip('/')}/"
+    dest = str(local_path) + os.sep
+    list_file = None
+    try:
+        fd, list_file = tempfile.mkstemp(prefix="ssh-gui-rsync-dl-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for p in transfer_paths:
+                fh.write(p + "\n")
+        argv = [
+            "rsync",
+            "-avz",
+            "--files-from",
+            list_file,
+            "-r",
+            *_rsync_reliability_flags(),
+            *_rsync_progress_flags(),
+            "-e",
+            _rsync_ssh_e(server),
+            src,
+            dest,
+        ]
+        _print_info_panel(
+            "Rsync download (selective)",
+            [
+                f"host:    {server.label}",
+                f"remote:  {src}",
+                f"local:   {dest}",
+                f"paths:   {len(clean)} selected → {len(transfer_paths)} "
+                "after folder expand (no --delete)",
+                "note:    selected folders include full subtree",
+                "confirm: y to run · Enter/N cancels",
+            ],
+        )
+        print(_c(_ANSI_CYAN_DIM, "  Selected:"))
+        for p in clean[:40]:
+            print(_c(_ANSI_CYAN_DIM, f"    · {p}"))
+        if len(clean) > 40:
+            print(_c(_ANSI_CYAN_DIM, f"    · … +{len(clean) - 40} more"))
+        print()
+        if not _confirm_yn(
+            "Download selected paths (folders = full subtree)?",
+            default_yes=False,
+        ):
+            return
+        try:
+            run_rsync_pretty(argv, server, direction="download")
+        except KeyboardInterrupt:
+            print(f"\n{_CANCEL_HINT}")
+            return
     finally:
         if list_file:
             try:
@@ -3331,6 +3974,36 @@ def pick_dirty_keep_paths(
             return [p for p, on in zip(paths, selected) if on]
 
 
+def _pull_keep_cleanup_script(path_q: str) -> str:
+    """Remove leftover Keep dir + .git/info/exclude entry (idempotent)."""
+    keep_root = shlex.quote(_PULL_KEEP_DIR)
+    return f"""
+cd {path_q} 2>/dev/null || exit 0
+KEEP_ROOT={keep_root}
+rm -rf -- "$KEEP_ROOT"
+EXCLUDE=.git/info/exclude
+if [ -f "$EXCLUDE" ]; then
+  grep -vxF "$KEEP_ROOT/" "$EXCLUDE" > "$EXCLUDE.tmp" 2>/dev/null \\
+    && mv "$EXCLUDE.tmp" "$EXCLUDE" \\
+    || rm -f "$EXCLUDE.tmp"
+fi
+"""
+
+
+def _cleanup_remote_pull_keep(server: core.Server, path: str) -> None:
+    """Best-effort remote cleanup of .ssh-gui-pull-keep after keep/abort."""
+    path_q = shlex.quote(normalize_remote_path(path))
+    try:
+        ssh_remote_capture_sudo_fallback(
+            server,
+            _pull_keep_cleanup_script(path_q),
+            timeout=60.0,
+            always_retry=True,
+        )
+    except Exception:  # noqa: BLE001 — never block the UI on cleanup
+        pass
+
+
 def _git_pull_keep_script(
     path_q: str,
     pull_snip: str,
@@ -3339,6 +4012,7 @@ def _git_pull_keep_script(
     """
     Backup only keep_paths → exclude dir → reset --hard → pull → restore.
     Unlisted dirty files are discarded by the reset.
+    Always removes .ssh-gui-pull-keep + exclude entry on script EXIT (success or fail).
     """
     keep_root = shlex.quote(_PULL_KEEP_DIR)
     copy_lines: List[str] = []
@@ -3360,9 +4034,18 @@ cd {path_q}
 KEEP_ROOT={keep_root}
 STAMP=$(date +%Y%m%d-%H%M%S)
 KEEP="$KEEP_ROOT/$STAMP"
+EXCLUDE=.git/info/exclude
+cleanup_keep() {{
+  rm -rf -- "$KEEP_ROOT"
+  if [ -f "$EXCLUDE" ]; then
+    grep -vxF "$KEEP_ROOT/" "$EXCLUDE" > "$EXCLUDE.tmp" 2>/dev/null \\
+      && mv "$EXCLUDE.tmp" "$EXCLUDE" \\
+      || rm -f "$EXCLUDE.tmp"
+  fi
+}}
+trap cleanup_keep EXIT
 mkdir -p "$KEEP"
 mkdir -p .git/info
-EXCLUDE=.git/info/exclude
 touch "$EXCLUDE"
 grep -qxF "$KEEP_ROOT/" "$EXCLUDE" 2>/dev/null || echo "$KEEP_ROOT/" >> "$EXCLUDE"
 : > "$KEEP/MANIFEST"
@@ -3381,6 +4064,7 @@ if [ -f "$KEEP/MANIFEST" ]; then
   done < "$KEEP/MANIFEST"
   echo "Keep: restored overwrite from $KEEP"
 fi
+echo "Keep: cleaned $KEEP_ROOT"
 """
 
 
@@ -3582,11 +4266,17 @@ cd {path_q}
         )
     except KeyboardInterrupt:
         print(f"\n{_CANCEL_HINT}")
+        if mode == "keep":
+            print(_c(_ANSI_CYAN_DIM, f"  Cleaning leftover {_PULL_KEEP_DIR}/…"))
+            _cleanup_remote_pull_keep(server, path)
         return
     _print_git_pull_output(_ssh_out_payload(out))
     if used_sudo:
         print("  used: sudo -S")
     print(f"Exit: {code}")
+    # Belt-and-suspenders: remote trap should have cleaned; sweep again after keep
+    if mode == "keep":
+        _cleanup_remote_pull_keep(server, path)
     _pause()
 
 
@@ -3872,14 +4562,14 @@ def action_rsync_download(server: core.Server) -> None:
     remote = normalize_remote_path(remote)
     src = f"{_ssh_target(server)}:{remote}/"
     dest = str(local_path) + os.sep
-    ssh_e = "ssh " + " ".join(shlex.quote(o) for o in _ssh_opts(server))
     argv = [
         "rsync",
         "-avz",
         "--delete",
+        *_rsync_reliability_flags(),
         *_rsync_progress_flags(),
         "-e",
-        ssh_e,
+        _rsync_ssh_e(server),
         src,
         dest,
     ]
@@ -3982,6 +4672,9 @@ def host_actions_menu(
                     ("upload_selective", "Rsync upload (selective)", True)
                 )
                 deploy_actions.append(("download", "Rsync download", True))
+                deploy_actions.append(
+                    ("download_selective", "Rsync download (selective)", True)
+                )
             else:
                 deploy_actions.append(
                     ("upload", "Rsync upload + fix permissions  (set web_local + web_remote in Edit)", False)
@@ -3995,6 +4688,13 @@ def host_actions_menu(
                 )
                 deploy_actions.append(
                     ("download", "Rsync download  (set web_local + web_remote in Edit)", False)
+                )
+                deploy_actions.append(
+                    (
+                        "download_selective",
+                        "Rsync download (selective)  (set web_local + web_remote in Edit)",
+                        False,
+                    )
                 )
             if can_chmod:
                 deploy_actions.append(("chmod", "Fix permissions only (dirs 755 / files 644)", True))
@@ -4185,6 +4885,21 @@ def host_actions_menu(
                 finally:
                     _resume_curses(stdscr)
                 status = "Download finished."
+            elif action == "download_selective":
+                local_root = Path(server.web_local or "").expanduser()
+                remote_root = normalize_remote_path(server.web_remote or "")
+                picked = pick_selective_download_paths(
+                    stdscr, server, local_root, remote_root
+                )
+                if picked:
+                    _suspend_curses(stdscr)
+                    try:
+                        action_rsync_download_selective(server, picked)
+                    finally:
+                        _resume_curses(stdscr)
+                    status = f"Selective download finished ({len(picked)} path(s))."
+                else:
+                    status = "Selective download cancelled."
             elif action == "chmod":
                 _suspend_curses(stdscr)
                 try:
