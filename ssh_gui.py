@@ -1005,7 +1005,39 @@ def _vault_setup_passphrase(stdscr: "curses._CursesWindow") -> Optional[str]:
         _curses_getch(stdscr)
 
 
-def ensure_vault_ready(stdscr: "curses._CursesWindow", config_path: Path) -> bool:
+def require_vault_unlock(
+    stdscr: "curses._CursesWindow",
+    config_path: Path,
+) -> bool:
+    """
+    If the vault session expired (or needs unlock), show the same passphrase
+    UI as startup. On success the caller continues in place (same menu/focus).
+    Returns False if the user cancels unlock.
+    """
+    if not config_path.is_file():
+        return True
+    try:
+        raw = _read_raw_map(config_path)
+    except (ValueError, yaml.YAMLError):
+        return True
+    if not isinstance(raw, dict) or not raw:
+        return True
+    if not _vault.vault_configured(raw):
+        return True
+    # Touch TTL; if expired, session clears and needs_unlock becomes true
+    if _vault.get_session().is_unlocked():
+        return True
+    if not _vault.needs_unlock(raw):
+        return True
+    return ensure_vault_ready(stdscr, config_path, session_expired=True)
+
+
+def ensure_vault_ready(
+    stdscr: "curses._CursesWindow",
+    config_path: Path,
+    *,
+    session_expired: bool = False,
+) -> bool:
     """
     Migration + unlock gate before the main list.
     Returns False if user cancels setup/unlock (caller should quit).
@@ -1043,7 +1075,11 @@ def ensure_vault_ready(stdscr: "curses._CursesWindow", config_path: Path) -> boo
         typed = _prompt_passphrase_box(
             stdscr,
             placeholder="Enter passphrase…",
-            hint="Unlock encrypted secrets (cached in memory for a few minutes).",
+            hint=(
+                "Session expired — unlock to continue where you left off."
+                if session_expired
+                else "Unlock encrypted secrets (cached in memory for a few minutes)."
+            ),
         )
         if typed is None:
             return False
@@ -1122,6 +1158,8 @@ def settings_menu(stdscr: "curses._CursesWindow", config_path: Path) -> None:
         return _vault.read_settings_from_path(config_path)
 
     while True:
+        if not require_vault_unlock(stdscr, config_path):
+            return
         settings = _load()
         actions = settings.normalized_actions()
         action_keys = list(_vault.DEFAULT_ACTIONS.keys())
@@ -1165,7 +1203,19 @@ def settings_menu(stdscr: "curses._CursesWindow", config_path: Path) -> None:
                 attr = curses.color_pair(4)
             _safe_add(stdscr, y, 0, ("  " + label)[: max(0, w - 1)], attr)
         stdscr.refresh()
-        key = _curses_getch(stdscr)
+        # Wake when cache TTL ends so unlock appears without a keypress
+        ms_left = _vault.get_session().ms_until_lock()
+        wake = 1000 if ms_left is None else (max(50, min(1000, ms_left)) if ms_left > 0 else 200)
+        try:
+            stdscr.timeout(wake)
+            stdscr.keypad(True)
+            key = stdscr.getch()
+        except curses.error:
+            key = -1
+        if key == -1:
+            continue
+        if not require_vault_unlock(stdscr, config_path):
+            return
         if key in (curses.KEY_UP, ord("k")):
             focus = (focus - 1) % len(rows)
         elif key in (curses.KEY_DOWN, ord("j")):
@@ -1624,6 +1674,7 @@ def host_form(
     stdscr: "curses._CursesWindow",
     existing_names: set,
     initial: Optional[Server] = None,
+    config_path: Optional[Path] = None,
 ) -> Optional[Tuple[str, Optional[Server]]]:
     """
     Navigate fields with ↑↓; typing edits the focused field immediately.
@@ -1689,6 +1740,8 @@ def host_form(
             curses.curs_set(0)
 
     while True:
+        if config_path is not None and not require_vault_unlock(stdscr, config_path):
+            return None
         stdscr.clear()
         h, w = stdscr.getmaxyx()
         title = "Edit host" if editing else "Add host"
@@ -1829,7 +1882,23 @@ def host_form(
                 pass
         stdscr.refresh()
 
-        key = _curses_get_wch(stdscr)
+        if config_path is not None:
+            ms_left = _vault.get_session().ms_until_lock()
+            wake = (
+                1000
+                if ms_left is None
+                else (max(50, min(1000, ms_left)) if ms_left > 0 else 200)
+            )
+            try:
+                stdscr.timeout(wake)
+                stdscr.keypad(True)
+                key = stdscr.get_wch()
+            except curses.error:
+                continue
+            if not require_vault_unlock(stdscr, config_path):
+                return None
+        else:
+            key = _curses_get_wch(stdscr)
 
         if key in (curses.KEY_UP,):
             focus_row(idx - 1)
@@ -1933,16 +2002,22 @@ def host_form(
 def add_host_form(
     stdscr: "curses._CursesWindow",
     existing_names: set,
+    config_path: Optional[Path] = None,
 ) -> Optional[Tuple[str, Optional[Server]]]:
-    return host_form(stdscr, existing_names, initial=None)
+    return host_form(
+        stdscr, existing_names, initial=None, config_path=config_path
+    )
 
 
 def edit_host_form(
     stdscr: "curses._CursesWindow",
     existing_names: set,
     server: Server,
+    config_path: Optional[Path] = None,
 ) -> Optional[Tuple[str, Optional[Server]]]:
-    return host_form(stdscr, existing_names, initial=server)
+    return host_form(
+        stdscr, existing_names, initial=server, config_path=config_path
+    )
 
 
 def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[Server]]:
@@ -1978,15 +2053,18 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 vault_ready = True
                 _curses_menu_poll_input(stdscr)
 
-            # Re-prompt unlock if the in-memory cache expired
-            try:
-                raw_chk = load_raw(config_path) if config_path.is_file() else {}
-            except (ValueError, yaml.YAMLError, FileNotFoundError):
-                raw_chk = {}
-            if isinstance(raw_chk, dict) and _vault.needs_unlock(raw_chk):
-                _curses_blocking_input(stdscr)
-                if not ensure_vault_ready(stdscr, config_path):
-                    return ("quit", None)
+            # Re-prompt unlock immediately when the in-memory cache expires
+            _curses_blocking_input(stdscr)
+            if not require_vault_unlock(stdscr, config_path):
+                return ("quit", None)
+            # Wake before TTL so unlock appears without waiting for a key
+            ms_left = _vault.get_session().ms_until_lock()
+            if ms_left is not None and 0 < ms_left < _MENU_POLL_MS:
+                try:
+                    stdscr.timeout(max(50, ms_left))
+                except curses.error:
+                    _curses_menu_poll_input(stdscr)
+            else:
                 _curses_menu_poll_input(stdscr)
 
             try:
@@ -2204,7 +2282,7 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 if chosen == ADD_ACTION:
                     existing = {s.name for s in servers}
                     _curses_blocking_input(stdscr)
-                    result = add_host_form(stdscr, existing)
+                    result = add_host_form(stdscr, existing, config_path=config_path)
                     _curses_menu_poll_input(stdscr)
                     if result is None:
                         continue
@@ -2235,7 +2313,9 @@ def menu_loop(config_path: Path, dry_run: bool = False) -> Tuple[str, Optional[S
                 assert isinstance(chosen, Server)
                 existing = {s.name for s in servers}
                 _curses_blocking_input(stdscr)
-                result = edit_host_form(stdscr, existing, chosen)
+                result = edit_host_form(
+                    stdscr, existing, chosen, config_path=config_path
+                )
                 _curses_menu_poll_input(stdscr)
                 if result is None:
                     continue

@@ -103,6 +103,19 @@ class _Session:
     def is_unlocked(self) -> bool:
         return self.get_key() is not None
 
+    def ms_until_lock(self) -> Optional[int]:
+        """
+        Milliseconds until cache expiry.
+        0 = already locked / no key; None = unlocked with no TTL (unused).
+        """
+        if self.key is None:
+            return 0
+        remaining = self.cache_minutes * 60.0 - (time.monotonic() - self.unlocked_at)
+        if remaining <= 0:
+            self.clear()
+            return 0
+        return max(1, int(remaining * 1000))
+
 
 _session = _Session()
 

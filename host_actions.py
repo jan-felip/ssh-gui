@@ -51,6 +51,39 @@ def _getch_blocking(stdscr: "curses._CursesWindow") -> int:
     return core._curses_getch(stdscr)
 
 
+def _getch_vault_aware(
+    stdscr: "curses._CursesWindow",
+    config_path: Path,
+) -> Optional[int]:
+    """
+    getch that wakes when the vault cache TTL ends and re-prompts unlock
+    before delivering a key. Returns None if unlock is cancelled (leave section).
+    """
+    import vault as _vault
+
+    while True:
+        if not core.require_vault_unlock(stdscr, config_path):
+            return None
+        ms_left = _vault.get_session().ms_until_lock()
+        wake = (
+            1000
+            if ms_left is None
+            else (max(50, min(1000, ms_left)) if ms_left > 0 else 200)
+        )
+        try:
+            stdscr.timeout(wake)
+            stdscr.keypad(True)
+            key = stdscr.getch()
+        except curses.error:
+            key = -1
+        if key == -1:
+            # TTL wake or idle poll — loop to unlock/redraw
+            continue
+        if not core.require_vault_unlock(stdscr, config_path):
+            return None
+        return key
+
+
 _CANCEL_HINT = "Cancelled. Press Esc or ← to leave the actions menu."
 _RUN_KEYS_NOTE = "keys:  Enter to run · Esc / ← in menu to cancel"
 
@@ -2873,6 +2906,7 @@ def pick_selective_upload_paths(
     server: core.Server,
     local_root: Path,
     remote_root: str,
+    config_path: Optional[Path] = None,
 ) -> Optional[List[str]]:
     """
     Two-pane browser: local (toggle upload) | remote (compare only).
@@ -3032,7 +3066,12 @@ def pick_selective_upload_paths(
         core._safe_add(stdscr, h - 1, 0, footer[: max(0, w - 1)], curses.color_pair(2))
         stdscr.refresh()
 
-        key = _getch_blocking(stdscr)
+        if config_path is not None:
+            key = _getch_vault_aware(stdscr, config_path)
+            if key is None:
+                return None
+        else:
+            key = _getch_blocking(stdscr)
         if key in (27, ord("q")):
             return None
         if key in (curses.KEY_UP, ord("k")):
@@ -3322,6 +3361,7 @@ def pick_selective_download_paths(
     server: core.Server,
     local_root: Path,
     remote_root: str,
+    config_path: Optional[Path] = None,
 ) -> Optional[List[str]]:
     """
     Two-pane browser: remote (toggle download) | local (compare only).
@@ -3552,7 +3592,12 @@ def pick_selective_download_paths(
     paint(chrome=True)
 
     while True:
-        key = _getch_blocking(stdscr)
+        if config_path is not None:
+            key = _getch_vault_aware(stdscr, config_path)
+            if key is None:
+                return None
+        else:
+            key = _getch_blocking(stdscr)
         if key in (27, ord("q")):
             return None
 
@@ -4601,6 +4646,7 @@ def host_actions_menu(
     """
     Runtime actions only. Paths/creds are configured via Edit (e).
     ← / q returns to main list.
+    Vault cache expiry interrupts in place with the unlock screen.
     """
     focus = 0  # index into selectable action list
     status = ""
@@ -4610,7 +4656,8 @@ def host_actions_menu(
     core._curses_blocking_input(stdscr)
 
     while True:
-        core._curses_blocking_input(stdscr)
+        if not core.require_vault_unlock(stdscr, config_path):
+            return server
         for s in core.load_servers(config_path):
             if s.name == server.name:
                 server = s
@@ -4828,7 +4875,9 @@ def host_actions_menu(
             core._safe_add(stdscr, y, 0, (prefix + label)[: max(0, w - 1)], attr)
 
         stdscr.refresh()
-        key = _getch_blocking(stdscr)
+        key = _getch_vault_aware(stdscr, config_path)
+        if key is None:
+            return server
         if key in (curses.KEY_UP, ord("k")):
             focus = (focus - 1) % len(selectable)
         elif key in (curses.KEY_DOWN, ord("j")):
@@ -4836,6 +4885,8 @@ def host_actions_menu(
         elif key in (curses.KEY_LEFT, 27, ord("q")):
             return server
         elif key in (curses.KEY_ENTER, 10, 13):
+            if not core.require_vault_unlock(stdscr, config_path):
+                return server
             action, _label, enabled = selectable[focus]
             if action == "back":
                 return server
@@ -4867,7 +4918,11 @@ def host_actions_menu(
                 local_root = Path(server.web_local or "").expanduser()
                 remote_root = normalize_remote_path(server.web_remote or "")
                 picked = pick_selective_upload_paths(
-                    stdscr, server, local_root, remote_root
+                    stdscr,
+                    server,
+                    local_root,
+                    remote_root,
+                    config_path=config_path,
                 )
                 if picked:
                     _suspend_curses(stdscr)
@@ -4889,7 +4944,11 @@ def host_actions_menu(
                 local_root = Path(server.web_local or "").expanduser()
                 remote_root = normalize_remote_path(server.web_remote or "")
                 picked = pick_selective_download_paths(
-                    stdscr, server, local_root, remote_root
+                    stdscr,
+                    server,
+                    local_root,
+                    remote_root,
+                    config_path=config_path,
                 )
                 if picked:
                     _suspend_curses(stdscr)
