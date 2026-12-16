@@ -796,6 +796,28 @@ def remi_drush_cmd(
     )
 
 
+# Explicit PHP binary + Drush entrypoint (before Remi / sudo).
+_PHP84_BIN = "/usr/local/bin/php84"
+_DRUSH_PHP = "vendor/bin/drush.php"
+
+
+def _shell_as_php84_drush(shell_after_cd: str) -> Optional[str]:
+    """
+    Rewrite vendor/bin/drush → /usr/local/bin/php84 vendor/bin/drush.php.
+    Returns None when shell_after_cd has no Drush invocation to rewrite.
+    """
+    if "vendor/bin/drush" not in shell_after_cd:
+        return None
+    rewritten = re.sub(
+        r"(?<![\w./])vendor/bin/drush(?!\.php)\b",
+        f"{_PHP84_BIN} {_DRUSH_PHP}",
+        shell_after_cd,
+    )
+    if rewritten == shell_after_cd:
+        return None
+    return rewritten
+
+
 def _safe_dump_stem(server_name: str) -> str:
     return _SAFE_NAME_RE.sub("_", server_name).strip("._") or "host"
 
@@ -1424,13 +1446,15 @@ def _exec_vendor_shell(
     Run shell_after_cd in web_remote.
 
     Chain (sudo skipped when missing):
-      cached Remi (user) → plain → Remi probe (user: source/scl/module/direct php)
+      plain → php84+drush.php (when Drush) → cached Remi (user) → Remi probe
       → same steps with sudo -S only if sudo exists + YAML password.
 
     Returns (server, code, output, used_remi).
     """
     path_q = shlex.quote(path)
     plain_cmd = f"cd {path_q} && {shell_after_cd}"
+    php84_shell = _shell_as_php84_drush(shell_after_cd)
+    php84_cmd = f"cd {path_q} && {php84_shell}" if php84_shell else None
     cached = server.remi_php if (server.remi_php and _REMI_PHP_RE.match(server.remi_php)) else None
     used_remi = False
     remi_enable_used = ""
@@ -1451,65 +1475,123 @@ def _exec_vendor_shell(
         )
         return _run(cmd, try_sudo=try_sudo)
 
+    def _try_php84(*, try_sudo: bool) -> Tuple[int, str]:
+        assert php84_cmd is not None
+        return _run(php84_cmd, try_sudo=try_sudo)
+
     # Pass 1: user-level only (no sudo)
-    if cached:
-        code, out = _try_remi(preferred=cached, quiet=True, try_sudo=False)
-        used_remi = True
-        remi_enable_used = remi_enable_for(cached)
-        if code != 0:
-            _print_red_block(
-                [
-                    f"Cached Remi {cached} failed (exit {code}).",
-                    "Retrying: plain → Remi php81–84 (user, no sudo)…",
-                ]
+    # Order: plain → php84+drush.php → Remi (cached then probe)
+    code, out1 = _run(plain_cmd, try_sudo=False)
+    if code == 0:
+        out = out1
+        used_remi = False
+        remi_enable_used = ""
+    else:
+        fail_lines = [ln for ln in (out1 or "").splitlines() if ln.strip()]
+        if php84_cmd:
+            fail_lines.append(
+                f"retrying {_PHP84_BIN} {_DRUSH_PHP} (before Remi)…"
             )
-            code, out1 = _run(plain_cmd, try_sudo=False)
+            _print_red_block(fail_lines)
+            code, out2 = _try_php84(try_sudo=False)
             if code == 0:
-                out = out1
+                out = out2
                 used_remi = False
                 remi_enable_used = ""
             else:
-                fail_lines = [ln for ln in (out1 or "").splitlines() if ln.strip()]
+                fail_lines = [ln for ln in (out2 or "").splitlines() if ln.strip()]
                 fail_lines.append(
                     "retrying Remi php81–84 (source / scl / module / direct php)…"
                 )
                 _print_red_block(fail_lines)
-                code, out = _try_remi(preferred=None, quiet=False, try_sudo=False)
-                used_remi = True
-                remi_enable_used = _parse_remi_enable_used(out) or remi_enable_used
-    else:
-        code, out1 = _run(plain_cmd, try_sudo=False)
-        if code == 0:
-            out = out1
+                if cached:
+                    code, out = _try_remi(
+                        preferred=cached, quiet=True, try_sudo=False
+                    )
+                    used_remi = True
+                    remi_enable_used = remi_enable_for(cached)
+                    if code != 0:
+                        code, out = _try_remi(
+                            preferred=None, quiet=False, try_sudo=False
+                        )
+                        remi_enable_used = (
+                            _parse_remi_enable_used(out) or remi_enable_used
+                        )
+                else:
+                    code, out = _try_remi(
+                        preferred=None, quiet=False, try_sudo=False
+                    )
+                    used_remi = True
+                    remi_enable_used = _parse_remi_enable_used(out)
         else:
-            fail_lines = [ln for ln in (out1 or "").splitlines() if ln.strip()]
             fail_lines.append(
                 "retrying Remi php81–84 (source / scl / module / direct php)…"
             )
             _print_red_block(fail_lines)
-            code, out = _try_remi(preferred=None, quiet=False, try_sudo=False)
-            used_remi = True
-            remi_enable_used = _parse_remi_enable_used(out)
+            if cached:
+                code, out = _try_remi(preferred=cached, quiet=True, try_sudo=False)
+                used_remi = True
+                remi_enable_used = remi_enable_for(cached)
+                if code != 0:
+                    code, out = _try_remi(
+                        preferred=None, quiet=False, try_sudo=False
+                    )
+                    remi_enable_used = (
+                        _parse_remi_enable_used(out) or remi_enable_used
+                    )
+            else:
+                code, out = _try_remi(preferred=None, quiet=False, try_sudo=False)
+                used_remi = True
+                remi_enable_used = _parse_remi_enable_used(out)
 
     # Pass 2: sudo only when still failing and sudo is actually available
+    # Same order: plain → php84 → Remi
     if code != 0 and _can_sudo(server):
         _print_red_block(
             ["User-level attempts failed; retrying with sudo -S …"]
         )
-        if cached:
-            code, out = _try_remi(preferred=cached, quiet=True, try_sudo=True)
-            used_remi = True
-            remi_enable_used = remi_enable_for(cached)
-        if code != 0:
-            code, out1 = _run(plain_cmd, try_sudo=True)
-            if code == 0:
-                out = out1
-                used_remi = False
-                remi_enable_used = ""
+        code, out1 = _run(plain_cmd, try_sudo=True)
+        if code == 0:
+            out = out1
+            used_remi = False
+            remi_enable_used = ""
+        else:
+            if php84_cmd:
+                code, out2 = _try_php84(try_sudo=True)
+                if code == 0:
+                    out = out2
+                    used_remi = False
+                    remi_enable_used = ""
+                else:
+                    if cached:
+                        code, out = _try_remi(
+                            preferred=cached, quiet=True, try_sudo=True
+                        )
+                        used_remi = True
+                        remi_enable_used = remi_enable_for(cached)
+                    if code != 0:
+                        code, out = _try_remi(
+                            preferred=None, quiet=False, try_sudo=True
+                        )
+                        used_remi = True
+                        remi_enable_used = (
+                            _parse_remi_enable_used(out) or remi_enable_used
+                        )
             else:
-                code, out = _try_remi(preferred=None, quiet=False, try_sudo=True)
-                used_remi = True
-                remi_enable_used = _parse_remi_enable_used(out) or remi_enable_used
+                if cached:
+                    code, out = _try_remi(
+                        preferred=cached, quiet=True, try_sudo=True
+                    )
+                    used_remi = True
+                    remi_enable_used = remi_enable_for(cached)
+                if code != 0:
+                    code, out = _try_remi(
+                        preferred=None, quiet=False, try_sudo=True
+                    )
+                    used_remi = True
+                    remi_enable_used = (
+                        _parse_remi_enable_used(out) or remi_enable_used
+                    )
 
     if code == 0 and used_remi and remi_enable_used:
         label = remi_php_label(remi_enable_used)
@@ -1614,7 +1696,7 @@ def action_drush(
     drush_args: str,
     config_path: Optional[Path] = None,
 ) -> core.Server:
-    """Run vendor/bin/drush <args> in web_remote (Remi user-level, sudo only if present)."""
+    """Run vendor/bin/drush <args> in web_remote (php84 → Remi → sudo)."""
     if not server.web_remote:
         return server
     path = normalize_remote_path(server.web_remote)
@@ -1622,10 +1704,10 @@ def action_drush(
     quiet = bool(cached)
     has_sudo = _can_sudo(server)
 
-    if cached:
-        note = f"note:  Remi {cached} (cached) → plain → Remi probe"
-    else:
-        note = "note:  plain → Remi php81–84 (source/scl/module/direct php)"
+    note = (
+        f"note:  plain → {_PHP84_BIN} {_DRUSH_PHP} → "
+        + (f"Remi {cached} (cached) → Remi probe" if cached else "Remi php81–84")
+    )
     if has_sudo:
         note += " → sudo -S last"
     else:
@@ -1679,7 +1761,7 @@ def action_drush(
             f"path: {path}",
             f"exit: {code}",
             f"cmd:  vendor/bin/drush {drush_args}",
-            "Tried: plain → Remi (source/scl/module/direct php)"
+            "Tried: plain → php84+drush.php → Remi (source/scl/module/direct php)"
             + (" → sudo -S" if has_sudo else " (sudo skipped — not installed)"),
             "Copy the output below for debugging.",
         ],
